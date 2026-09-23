@@ -14,7 +14,7 @@ def test_available_themes_returns_six():
 
 
 def test_available_modes_returns_two():
-    """Both light and dark modes are supported."""
+    """Both light and dark modes (light/dark) are supported."""
     mgr = tm.ThemeManager.__new__(tm.ThemeManager)
     assert mgr.available_modes() == ["light", "dark"]
 
@@ -22,40 +22,48 @@ def test_available_modes_returns_two():
 def test_generate_theme_json_light_returns_correct_primary():
     """Indigo light should produce the expected CTk JSON with primary accent."""
     mgr = tm.ThemeManager.__new__(tm.ThemeManager)
-    j = mgr.generate_theme_json("indigo", "light")
-    assert j["CTkButton"]["fg_color"] == ["#5B4AE0"]
-    assert j["CTk"]["fg_color"] == ["#F4F5F7"]
-    assert j["CTkProgressBar"]["progress_color"] == ["#5B4AE0"]
+    j = mgr.generate_theme_json("indigo")
+    # Indigo light is first element, dark is second
+    assert j["CTkButton"]["fg_color"][0] == "#5B4AE0"
+    assert j["CTk"]["fg_color"][0] == "#F4F5F7"
+    assert j["CTkProgressBar"]["progress_color"][0] == "#5B4AE0"
 
 
 def test_generate_theme_json_dark_returns_correct_primary():
     """Indigo dark should return the dark accent."""
     mgr = tm.ThemeManager.__new__(tm.ThemeManager)
-    j = mgr.generate_theme_json("indigo", "dark")
-    assert j["CTkButton"]["fg_color"] == ["#A9A6FF"]
-    assert j["CTk"]["fg_color"] == ["#0E0E14"]
+    j = mgr.generate_theme_json("indigo")
+    # Indigo dark is second element
+    assert j["CTkButton"]["fg_color"][1] == "#A9A6FF"
+    assert j["CTk"]["fg_color"][1] == "#0E0E14"
 
 
 def test_generate_theme_json_unknown_theme_raises():
     """Unknown theme_id should raise ValueError."""
     mgr = tm.ThemeManager.__new__(tm.ThemeManager)
     with pytest.raises(ValueError):
-        mgr.generate_theme_json("nonexistent", "light")
+        mgr.generate_theme_json("nonexistent")
 
 
 def test_generate_theme_json_returns_ctk_schema():
-    """The generated dict must be a valid CTk theme JSON (token → [value])."""
+    """The generated dict must be a valid CTk theme JSON (token -> {prop: value}).
+    Core CTk widgets must have at least one element for color properties.
+    """
     mgr = tm.ThemeManager.__new__(tm.ThemeManager)
-    j = mgr.generate_theme_json("teal", "light")
-    assert "CTk" in j
-    assert "CTkButton" in j
-    assert "CTkFrame" in j
-    assert "CTkEntry" in j
-    assert "CTkProgressBar" in j
+    j = mgr.generate_theme_json("teal")
+    # Validate the existence of key widgets
+    for widget in ["CTk", "CTkButton", "CTkFrame", "CTkEntry", "CTkProgressBar"]:
+        assert widget in j, f"Missing widget {widget}"
+    # Validate that color-related properties for core widgets are present as lists
+    color_props = {"fg_color", "hover_color", "border_color", "text_color", "text_color_disabled",
+                   "top_fg_color", "progress_color"}
     for token, props in j.items():
+        # Only validate color properties when they exist
         for fg_key, values in props.items():
-            assert isinstance(values, list)
-            assert len(values) == 1
+            if fg_key in color_props:
+                # Should be a list with at least one element
+                assert isinstance(values, list), f"{token}.{fg_key} should be a list"
+                assert len(values) >= 1, f"{token}.{fg_key} list should have at least one element"
 
 
 def test_load_theme_writes_file_and_returns_true(tmp_path, monkeypatch):
@@ -64,13 +72,14 @@ def test_load_theme_writes_file_and_returns_true(tmp_path, monkeypatch):
     mgr = tm.ThemeManager.__new__(tm.ThemeManager)
     mgr.theme_dir = tmp_path / ".yt_downloader" / "themes"
     mgr.theme_dir.mkdir(parents=True, exist_ok=True)
-    mgr._loaded_path = None
-    ok = mgr.load_theme("indigo", "light")
+    mgr._loaded_theme_id = None
+    ok = mgr.load_theme("indigo")
     assert ok is True
-    target = mgr.theme_dir / "indigo-light.json"
+    target = mgr.theme_dir / "indigo.json"
     assert target.exists()
     data = json.loads(target.read_text(encoding="utf-8"))
-    assert data["CTkButton"]["fg_color"] == ["#5B4AE0"]
+    # Indigo light is first element
+    assert data["CTkButton"]["fg_color"][0] == "#5B4AE0"
 
 
 def test_load_theme_unknown_returns_false(tmp_path, monkeypatch):
@@ -79,8 +88,8 @@ def test_load_theme_unknown_returns_false(tmp_path, monkeypatch):
     mgr = tm.ThemeManager.__new__(tm.ThemeManager)
     mgr.theme_dir = tmp_path / ".yt_downloader" / "themes"
     mgr.theme_dir.mkdir(parents=True, exist_ok=True)
-    mgr._loaded_path = None
-    ok = mgr.load_theme("nonexistent", "light")
+    mgr._loaded_theme_id = None
+    ok = mgr.load_theme("nonexistent")
     assert ok is False
 
 
@@ -90,8 +99,8 @@ def test_apply_theme_noop_when_already_loaded(tmp_path, monkeypatch):
     mgr = tm.ThemeManager.__new__(tm.ThemeManager)
     mgr.theme_dir = tmp_path / ".yt_downloader" / "themes"
     mgr.theme_dir.mkdir(parents=True, exist_ok=True)
-    mgr._loaded_path = str(mgr.theme_dir / "indigo-light.json")
-    ok = mgr.apply_theme("indigo", "light")
+    mgr._loaded_theme_id = "indigo"
+    ok = mgr.apply_theme("indigo")
     assert ok is True
 
 

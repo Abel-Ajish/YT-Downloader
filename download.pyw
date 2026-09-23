@@ -571,7 +571,7 @@ class MegaDownloader(ctk.CTk):
         ctk.set_appearance_mode(self.appearance_mode)
         # Re-apply theme for new light/dark mode
         current_theme = self.settings_mgr.get("theme_id", "indigo")
-        self.theme_mgr.apply_theme(current_theme, self.appearance_mode.lower())
+        self.theme_mgr.apply_theme(current_theme)
         self.save_current_settings()
 
     def open_theme_picker(self):
@@ -586,10 +586,9 @@ class MegaDownloader(ctk.CTk):
         ctk.CTkLabel(picker, text="Preset Themes", font=("Arial", 16, "bold")).pack(pady=(15, 10))
 
         current_theme = self.settings_mgr.get("theme_id", "indigo")
-        current_mode = self.settings_mgr.get("theme_mode", "light")
 
         def pick_theme(theme_id):
-            if self.theme_mgr.apply_theme(theme_id, current_mode):
+            if self.theme_mgr.apply_theme(theme_id):
                 self.settings_mgr.save_settings({"theme_id": theme_id})
                 # Update UI to reflect new theme
                 self.after(50, picker.destroy)

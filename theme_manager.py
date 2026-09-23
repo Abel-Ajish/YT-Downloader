@@ -10,12 +10,20 @@ The approach: each theme's JSON payload contains only the color overrides
 we want (primary accent, etc.). When loaded, it merges with the built-in
 blue theme so every CTk widget key gets a value — we never leave a widget
 reading a bare dict that is missing keys like "border_color".
+
+The merged theme JSON contains for each property either:
+   - a list of two elements [light_value, dark_value] if the property varies by appearance mode, or
+   - a single value (string, int, etc.) if the property does not vary by appearance mode.
+
+CTk, at render time, will use the first element of the list for light mode and the second
+for dark mode. Properties that are single values are used as-is for both modes.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import os
 import pathlib
 from typing import Optional
 
@@ -31,8 +39,10 @@ logger = logging.getLogger("yt_downloader")
 # base so CTk widgets never hit a missing-key error.
 # ---------------------------------------------------------------------------
 
-_BASE_BLUE: dict[str, dict[str, list[str] | int]] | None = None
+_BASE_BLUE: dict[str, dict[str, list[str] | str | int]] | None = None
 
+# Properties that are expected to vary by appearance mode and thus should be
+# stored as [light, dark] lists in the theme JSON.
 _COLOR_PROPS = {
     "fg_color",
     "hover_color",
@@ -49,17 +59,38 @@ def _ensure_blue_loaded():
     if _BASE_BLUE is not None:
         return
     ctk.ThemeManager.load_theme("blue")
-    _BASE_BLUE = ctk.ThemeManager.theme.copy()
+    base = ctk.ThemeManager.theme.copy()
+    # Ensure that every color property in the base theme is a list of two elements
+    # [light_value, dark_value]. If it's a scalar, duplicate it for both modes.
+    for token in base:
+        for prop in _COLOR_PROPS:
+            if prop in base[token]:
+                val = base[token][prop]
+                if isinstance(val, list):
+                    if len(val) == 2:
+                        # Already a two-element list, leave as is
+                        pass
+                    else:
+                        # Not two elements: duplicate the first element to make two
+                        base[token][prop] = [val[0], val[0]]
+                else:
+                    # Scalar value: duplicate for both modes
+                    base[token][prop] = [val, val]
+    # Fix CTkLabel fg_color to be the same as CTk fg_color (window background) so it's a valid color
+    if "CTkLabel" in base and "fg_color" in base["CTkLabel"] and "CTk" in base and "fg_color" in base["CTk"]:
+        base["CTkLabel"]["fg_color"] = base["CTk"]["fg_color"]
+    _BASE_BLUE = base
     logger.debug("Built-in base blue theme captured, %d widget keys", len(_BASE_BLUE))
 
 
 # ---------------------------------------------------------------------------
 # 6 preset Material You–inspired palettes (light / dark). Each inner dict
-# maps a CTk widget token → [light_value, dark_value].  Only the tokens
-# we actively override are listed; the rest fall through to _BASE_BLUE.
+# maps a CTk widget token -> {prop: [light_value, dark_value]} or {prop: scalar_value}
+# for properties that do not vary by mode. Only the tokens we actively override
+# are listed; the rest fall through to _BASE_BLUE.
 # ---------------------------------------------------------------------------
 
-BUILTIN: dict[str, dict[str, list[str] | int]] = {
+BUILTIN: dict[str, dict[str, dict[str, list[str]]]] = {
     "indigo": {
         "CTk": {"fg_color": ["#F4F5F7", "#0E0E14"]},
         "CTkButton": {
@@ -141,6 +172,10 @@ BUILTIN: dict[str, dict[str, list[str] | int]] = {
 }
 
 
+# ---------------------------------------------------------------------------
+# ThemeManager — manages preset themes and applies them to the running app.
+# ---------------------------------------------------------------------------
+
 class ThemeManager:
     """Manage preset themes and apply them to the running CustomTkinter app."""
 
@@ -148,88 +183,122 @@ class ThemeManager:
         self.settings_mgr = settings_mgr
         self.theme_dir = pathlib.Path.home() / ".yt_downloader" / "themes"
         self.theme_dir.mkdir(parents=True, exist_ok=True)
-        self._loaded_path: Optional[str] = None
+        self._loaded_theme_id: Optional[str] = None
+        # Ensure _BASE_BLUE is available when a ThemeManager is constructed
         _ensure_blue_loaded()
 
     def available_themes(self) -> list[str]:
+        """Return the 6 preset theme IDs."""
         return list(BUILTIN.keys())
 
     def available_modes(self) -> list[str]:
         return ["light", "dark"]
 
-    def _deep_merge_overrides(self, custom_payload: dict[str, dict[str, list[str] | int]]) -> dict[str, dict[str, list[str] | int]]:
-        """Merge custom payload on top of the built-in blue base."""
+    def _deep_merge_overrides(self, custom_payload: dict[str, dict[str, list[str]]]) -> dict[str, dict[str, list[str] | str | int]]:
+        """Merge custom payload on top of the built-in blue base.
+
+        The result has every CTk widget key present.  For each property:
+          - If the property value in custom_payload is a list of two elements, it replaces the base value.
+          - If the property value in custom_payload is a scalar, it replaces the base value.
+          - If the property is not in custom_payload, the base value is kept.
+        The base value is guaranteed to be a list of two elements for color properties
+        (see _ensure_blue_loaded) and may be a list of two or a scalar for other properties.
+        """
         if _BASE_BLUE is None:
             _ensure_blue_loaded()
 
-        merged: dict[str, dict[str, list[str] | int]] = {}
+        merged: dict[str, dict[str, list[str] | str | int]] = {}
         for token in _BASE_BLUE:
             merged[token] = {}
-            for fg_key in _BASE_BLUE[token]:
-                base_val = _BASE_BLUE[token][fg_key]
-                if fg_key in _COLOR_PROPS:
-                    val = base_val  # already a [light, dark] list
-                    if token in custom_payload and fg_key in custom_payload[token]:
-                        val = custom_payload[token][fg_key]
-                else:
-                    val = base_val  # scalar like int
-                    if token in custom_payload and fg_key in custom_payload[token]:
-                        val = custom_payload[token][fg_key]
-                merged[token][fg_key] = val
+            for prop, base_val in _BASE_BLUE[token].items():
+                # Start with the base value
+                val = base_val
+                # If custom_payload has an override for this token and property, use it
+                if token in custom_payload and prop in custom_payload[token]:
+                    val = custom_payload[token][prop]
+                merged[token][prop] = val
+        # Also include any extra tokens the custom payload has that blue doesn't
         for token, props in custom_payload.items():
             if token not in merged:
                 merged[token] = props
             else:
-                for fg_key, val in props.items():
-                    if fg_key not in merged[token]:
-                        merged[token][fg_key] = val
+                for prop, val in props.items():
+                    if prop not in merged[token]:
+                        merged[token][prop] = val
         return merged
 
-    def generate_theme_json(self, theme_id: str, mode: str = "light") -> dict:
-        """Return the CTk JSON dict for theme_id and mode."""
+    def generate_theme_json(self, theme_id: str) -> dict:
+        """Return the CTk JSON dict for *theme_id*.
+
+        The dict has every CTk widget key present (merged with the built-in
+        blue base), so ThemeManager.load_theme() never errors on a missing key.
+        The JSON is suitable for loading via ctk.set_default_color_theme() and
+        contains both light and dark values for properties that vary by mode.
+        """
         _ensure_blue_loaded()
 
         palette = BUILTIN.get(theme_id)
         if palette is None:
             raise ValueError(f"Unknown theme_id: {theme_id!r}")
 
-        mode_idx = 0 if mode == "light" else 1
-        payload: dict[str, dict[str, list[str] | int]] = {}
+        # Build a payload dict with the values from our preset (lists of two for color properties)
+        payload: dict[str, dict[str, list[str]]] = {}
         for token, props in palette.items():
             payload[token] = {
-                fg_key: [vals[mode_idx]] if fg_key in _COLOR_PROPS else vals
-                for fg_key, vals in props.items()
+                prop: props[prop]  # list of two
+                for prop in props.keys()
             }
-        return self._deep_merge_overrides(payload)
 
-    def load_theme(self, theme_id: str, mode: str = "light") -> bool:
-        """Write theme JSON to disk and load into CustomTkinter."""
+        merged = self._deep_merge_overrides(payload)
+        return merged
+
+    def load_theme(self, theme_id: str) -> bool:
+        """Write the theme JSON to disk and load it into CustomTkinter.
+
+        Returns True on success, False if the theme_id is unknown.
+        The generated JSON is deep-merged with the built-in blue theme so
+        CTk widget keys that are not explicitly overridden still have values.
+        The theme JSON contains both light and dark values for properties that
+        vary by mode, so switching appearance mode does not require reloading
+        the theme.
+        """
         try:
-            theme_json = self.generate_theme_json(theme_id, mode)
-            target = self.theme_dir / f"{theme_id}-{mode}.json"
+            theme_json = self.generate_theme_json(theme_id)
+            target = self.theme_dir / f"{theme_id}.json"
             with open(target, "w", encoding="utf-8") as f:
                 json.dump(theme_json, f, indent=2, ensure_ascii=False)
             ctk.set_default_color_theme(str(target))
-            self._loaded_path = str(target)
-            logger.info(f"Theme '{theme_id} ({mode})' loaded from {target}")
+            self._loaded_theme_id = theme_id
+            logger.info(f"Theme '{theme_id}' loaded from {target}")
             return True
         except Exception as exc:
-            logger.error(f"Failed to load theme {theme_id} {mode}: {exc}")
+            logger.error(f"Failed to load theme {theme_id}: {exc}")
             return False
 
-    def apply_theme(self, theme_id: str, mode: str = "light") -> bool:
-        """Switch running app to a different preset theme / mode."""
-        if self._loaded_path and self._loaded_path.endswith(f"{theme_id}-{mode}.json"):
+    def apply_theme(self, theme_id: str) -> bool:
+        """Switch the running app to a different preset theme.
+
+        If the requested theme is already loaded, this is a no-op and returns True.
+        Otherwise generates + writes + loads the new theme and returns True.
+        """
+        # If already on this theme, skip
+        if self._loaded_theme_id == theme_id:
+            logger.debug(f"Already on theme '{theme_id}' — no re-apply needed")
             return True
-        return self.load_theme(theme_id, mode)
+        return self.load_theme(theme_id)
 
 
 def auto_load_saved_theme(settings_mgr) -> bool:
-    """Attempt to load the user's saved theme from settings."""
+    """Attempt to load the user's saved theme from settings; return True if applied."""
     theme_id = settings_mgr.get("theme_id", "indigo")
     mode = settings_mgr.get("theme_mode", "light")
     tm = ThemeManager(settings_mgr)
-    ok = tm.load_theme(theme_id, mode)
+    ok = tm.load_theme(theme_id)
     if ok:
-        settings_mgr.save_settings({"theme_id": theme_id, "theme_mode": mode})
+        # Set the appearance mode separately
+        ctk.set_appearance_mode(mode)
+        settings_mgr.save_settings({
+            "theme_id": theme_id,
+            "theme_mode": mode,
+        })
     return ok
