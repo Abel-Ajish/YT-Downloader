@@ -1,3 +1,5 @@
+import errno
+import random
 import customtkinter as ctk
 import yt_dlp
 import os
@@ -11,7 +13,12 @@ import requests
 import tempfile
 import hashlib
 import sys
-# import webbrowser  # unused
+from urllib.parse import urlparse, urlunparse
+try:
+    import idna
+    HAS_IDNA = True
+except ImportError:
+    HAS_IDNA = False
 from PIL import Image
 from io import BytesIO
 from pathlib import Path
@@ -22,9 +29,123 @@ from logger_config import setup_logging
 from dependency_manager import check_dependencies
 from settings_manager import SettingsManager
 from utils import sanitize_filename
+from theme_manager import ThemeManager, auto_load_saved_theme
 
 # Initialize logging
 logger = setup_logging()
+
+
+def is_valid_youtube_url(url: str) -> bool:
+    """Validate YouTube URL with IDN (Internationalized Domain Name) support.
+
+    Args:
+        url: URL string to validate
+
+    Returns:
+        bool: True if valid YouTube URL, False otherwise
+    """
+    try:
+        if not url or not isinstance(url, str):
+            return False
+
+        url = url.strip()
+        if not url:
+            return False
+
+        # Parse the URL
+        parsed = urlparse(url)
+
+        # Check if it's a valid URL scheme
+        if parsed.scheme not in ('http', 'https', ''):
+            return False
+
+        # Handle empty scheme (like "www.youtube.com/watch?v=...")
+        if not parsed.scheme:
+            if not parsed.netloc.startswith('www.youtube.com') and not parsed.netloc.startswith('youtu.be'):
+                return False
+            # Assume http for empty scheme
+            parsed = urlparse('http://' + url)
+        elif not parsed.netloc:
+            return False
+
+        # Handle IDN (Internationalized Domain Names)
+        hostname = parsed.hostname
+        if hostname:
+            try:
+                # Convert to ASCII if needed (IDN -> punycode)
+                if HAS_IDNA:
+                    ascii_hostname = idna.encode(hostname).decode('ascii')
+                else:
+                    # Fallback if idna is not available
+                    ascii_hostname = hostname
+
+                # Reconstruct netloc with potential port
+                if parsed.port:
+                    netloc = f"{ascii_hostname}:{parsed.port}"
+                else:
+                    netloc = ascii_hostname
+            except Exception:
+                # If IDN encoding fails, use as-is
+                netloc = parsed.netloc
+        else:
+            netloc = parsed.netloc
+
+        # Reconstruct URL for validation
+        normalized_url = urlunparse((
+            parsed.scheme or 'http',
+            netloc,
+            parsed.path,
+            parsed.params,
+            parsed.query,
+            parsed.fragment
+        )).lower()
+
+        # Check if it's a YouTube URL
+        return normalized_url.startswith(('http://www.youtube.com/', 'https://www.youtube.com/',
+                                          'http://youtu.be/', 'https://youtu.be/'))
+    except Exception:
+        return False
+
+class MetricsCollector:
+    def __init__(self):
+        self.download_attempts = 0
+        self.download_successes = 0
+        self.download_failures = 0
+        self.update_checks = 0
+        self.update_successes = 0
+        self.update_failures = 0
+        self.start_time = time.time()
+
+    def record_download_attempt(self, success: bool):
+        self.download_attempts += 1
+        if success:
+            self.download_successes += 1
+        else:
+            self.download_failures += 1
+
+    def record_update_check(self, success: bool):
+        self.update_checks += 1
+        if success:
+            self.update_successes += 1
+        else:
+            self.update_failures += 1
+
+    def get_stats(self) -> dict:
+        uptime = time.time() - self.start_time
+        return {
+            "uptime_seconds": uptime,
+            "download_attempts": self.download_attempts,
+            "download_success_rate": (
+                self.download_successes / max(1, self.download_attempts)
+            ),
+            "update_checks": self.update_checks,
+            "update_success_rate": (
+                self.update_successes / max(1, self.update_checks)
+            )
+        }
+
+# Global metrics instance
+metrics = MetricsCollector()
 
 # Constants
 GITHUB_REPO = "Abel-Ajish/YT-Downloader"
@@ -36,15 +157,19 @@ class MegaDownloader(ctk.CTk):
 
         # Load Settings
         self.settings_mgr = SettingsManager()
-        
+
+        # Initialize ThemeManager and load saved theme (must happen before UI build)
+        self.theme_mgr = ThemeManager(self.settings_mgr)
+        auto_load_saved_theme(self.settings_mgr)
+
         # Window Setup
         self.title("Youtube Audio/Video Downloader")
-        
+
         # Calculate Half Screen Size
         screen_width = self.winfo_screenwidth()
         screen_height = self.winfo_screenheight()
         half_width = screen_width // 2
-        
+
         # Load Settings or Default to Half Screen
         geometry = self.settings_mgr.get("window_geometry", f"{half_width}x{screen_height}+0+0")
         self.geometry(geometry)
@@ -55,11 +180,10 @@ class MegaDownloader(ctk.CTk):
         if not self.settings_mgr.get("has_launched_before", False):
             self.after(100, lambda: self.state('zoomed'))
             self.settings_mgr.save_settings({"has_launched_before": True})
-        
-        # Apply Theme
+
+        # Apply appearance mode (light/dark)
         self.appearance_mode = self.settings_mgr.get("appearance_mode")
         ctk.set_appearance_mode(self.appearance_mode)
-        ctk.set_default_color_theme("blue")
 
         # Variables
         self.save_dir = self.settings_mgr.get("save_dir")
@@ -82,6 +206,25 @@ class MegaDownloader(ctk.CTk):
         if not check_dependencies(self):
             logger.warning("Dependencies check failed or user opted out.")
 
+    def check_disk_space(self, path, required_bytes):
+        """Check if sufficient disk space is available at the given path.
+
+        Args:
+            path: Path to check disk space for
+            required_bytes: Minimum required bytes of free space
+
+        Returns:
+            bool: True if sufficient space is available, False otherwise
+        """
+        try:
+            import shutil
+            stat = shutil.disk_usage(path)
+            return stat.free >= required_bytes
+        except OSError as e:
+            logger.warning(f"Could not check disk space: {e}")
+            # Fail open - if we can't check, allow the operation to proceed
+            return True
+
     def _build_ui(self):
         # --- Main Container (Non-Scrollable for Full Screen Density) ---
         self.main_container = ctk.CTkFrame(self, fg_color="transparent")
@@ -90,16 +233,21 @@ class MegaDownloader(ctk.CTk):
         # Header & Theme Toggle
         self.header_frame = ctk.CTkFrame(self.main_container, fg_color="transparent")
         self.header_frame.pack(pady=(10, 2), fill="x", padx=40)
-        
+
         self.title_lbl = ctk.CTkLabel(self.header_frame, text="Youtube Audio/Video Downloader", font=("Arial", 18, "bold"))
         self.title_lbl.pack(side="left")
-        
+
+        # Theme controls: light/dark switch + palette picker
         self.theme_switch = ctk.CTkSwitch(self.header_frame, text="Dark Mode", command=self.toggle_theme)
         if self.appearance_mode == "Dark":
             self.theme_switch.select()
         else:
             self.theme_switch.deselect()
-        self.theme_switch.pack(side="right")
+        self.theme_switch.pack(side="right", padx=(10, 0))
+
+        self.palette_btn = ctk.CTkButton(self.header_frame, text="🎨", width=32, height=28,
+                                         command=self.open_theme_picker, font=("Arial", 14))
+        self.palette_btn.pack(side="right", padx=(0, 0))
 
         # --- Top Info Bar ---
         self.top_info_frame = ctk.CTkFrame(self.main_container, fg_color="transparent")
@@ -263,23 +411,31 @@ class MegaDownloader(ctk.CTk):
         url = self.url_entry.get().strip()
         if url == self.current_metadata_url:
             return
-            
-        if not url.startswith(('http://', 'https://', 'www.')):
-            self.preview_frame.pack_forget()
+
+        if not is_valid_youtube_url(url):
+            self._hide_preview()
             return
 
         # Show a "Loading" state immediately if it looks like a full link
-        if len(url) > 15: 
+        if len(url) > 15:
             self.video_title_lbl.configure(text="Fetching video details...")
             self.video_duration_lbl.configure(text="Please wait...")
             self.thumb_label.configure(image=None, text="⌛")
-            self.preview_frame.pack(pady=2, padx=40, fill="x", after=self.url_entry)
+            self._show_preview()
 
         self.current_metadata_url = url
         # Debounce to avoid too many requests while typing - reduced to 300ms for "immediate" feel
         if hasattr(self, '_metadata_job'):
             self.after_cancel(self._metadata_job)
         self._metadata_job = self.after(300, lambda: threading.Thread(target=self.fetch_metadata, args=(url,), daemon=True).start())
+
+    def _show_preview(self):
+        """Show the preview frame - called from main thread only."""
+        self.preview_frame.pack(pady=5, padx=40, fill="x", after=self.url_entry)
+
+    def _hide_preview(self):
+        """Hide the preview frame - called from main thread only."""
+        self.preview_frame.pack_forget()
 
     def fetch_metadata(self, url):
         try:
@@ -413,7 +569,42 @@ class MegaDownloader(ctk.CTk):
         else:
             self.appearance_mode = "Light"
         ctk.set_appearance_mode(self.appearance_mode)
+        # Re-apply theme for new light/dark mode
+        current_theme = self.settings_mgr.get("theme_id", "indigo")
+        self.theme_mgr.apply_theme(current_theme, self.appearance_mode.lower())
         self.save_current_settings()
+
+    def open_theme_picker(self):
+        """Open a small modal to pick from preset themes."""
+        picker = ctk.CTkToplevel(self)
+        picker.title("Choose Theme")
+        picker.geometry("320x320")
+        picker.resizable(False, False)
+        picker.attributes("-topmost", True)
+        picker.grab_set()
+
+        ctk.CTkLabel(picker, text="Preset Themes", font=("Arial", 16, "bold")).pack(pady=(15, 10))
+
+        current_theme = self.settings_mgr.get("theme_id", "indigo")
+        current_mode = self.settings_mgr.get("theme_mode", "light")
+
+        def pick_theme(theme_id):
+            if self.theme_mgr.apply_theme(theme_id, current_mode):
+                self.settings_mgr.save_settings({"theme_id": theme_id})
+                # Update UI to reflect new theme
+                self.after(50, picker.destroy)
+            else:
+                messagebox.showerror("Error", f"Failed to apply theme: {theme_id}", parent=picker)
+
+        for tid in self.theme_mgr.available_themes():
+            btn = ctk.CTkButton(picker, text=tid.capitalize(), width=200, height=32,
+                                command=lambda t=tid: pick_theme(t),
+                                fg_color=("gray85", "gray25") if tid != current_theme else None,
+                                text_color=("black", "white"))
+            btn.pack(pady=4)
+
+        ctk.CTkButton(picker, text="Close", width=200, height=28,
+                      command=picker.destroy, fg_color=("gray70", "gray30")).pack(pady=(15, 15))
 
     def choose_folder(self):
         folder = filedialog.askdirectory(initialdir=self.save_dir)
@@ -483,6 +674,13 @@ class MegaDownloader(ctk.CTk):
         url = self.url_entry.get().strip()
         if not url:
             self.after(0, lambda: self.status_label.configure(text="Operation Cancelled: URL Entry box is empty!", text_color="#c92a2a"))
+            return
+
+        # Check disk space before starting download
+        if not self.check_disk_space(self.save_dir, 500*1024*1024):  # 500MB minimum
+            self.after(0, lambda: self.status_label.configure(text="Insufficient disk space. Please free up space and try again.", text_color="#c92a2a"))
+            self.after(0, lambda: messagebox.showwarning("Insufficient Disk Space",
+                "Please ensure you have at least 500MB of free space available for downloads."))
             return
 
         self.after(0, lambda: self.download_btn.configure(state="disabled"))
@@ -609,9 +807,21 @@ class MegaDownloader(ctk.CTk):
                                 found = True
                                 break
                         if not found:
-                            # Try fuzzy search in the directory
-                            possible_files = [f for f in os.listdir(self.save_dir) if f.startswith(os.path.basename(base_name))]
+                            # Try fuzzy search in the directory - only recent files (last 5 seconds) to avoid collision
+                            import time
+                            now = time.time()
+                            possible_files = []
+                            for f in os.listdir(self.save_dir):
+                                if f.startswith(os.path.basename(base_name)):
+                                    try:
+                                        fp = os.path.join(self.save_dir, f)
+                                        if os.path.getmtime(fp) > now - 5:  # modified within last 5 seconds
+                                            possible_files.append(f)
+                                    except OSError:
+                                        pass
                             if possible_files:
+                                # Sort by modification time, newest first
+                                possible_files.sort(key=lambda f: os.path.getmtime(os.path.join(self.save_dir, f)), reverse=True)
                                 file_path = os.path.join(self.save_dir, possible_files[0])
 
                     elif "Audio" in media_type:
@@ -647,9 +857,30 @@ class MegaDownloader(ctk.CTk):
                     # Use the original (unsanitized) title in history for readability
                     self.save_to_history(original_title)
                     self.perform_post_action(file_path)
+                    # Record successful download attempt
+                    metrics.record_download_attempt(True)
                     
-        except Exception as e:
-            logger.error(f"Download attempt failed: {e}")
+        except yt_dlp.utils.DownloadError as de:
+            # Handle specific download errors with user guidance
+            error_msg = str(de)
+            if "HTTP Error 429" in error_msg:
+                user_msg = "YouTube rate limit exceeded. Please wait before trying again."
+            elif "Video unavailable" in error_msg:
+                user_msg = "This video is not available in your region or has been removed."
+            elif "HTTP Error 404" in error_msg:
+                user_msg = "Video not found. Please check the URL."
+            elif "Unable to download webpage" in error_msg:
+                user_msg = "Failed to connect to YouTube. Please check your internet connection."
+            elif "Video not found" in error_msg:
+                user_msg = "Video not found. It may have been removed or made private."
+            else:
+                user_msg = f"Download failed: {error_msg.split(';')[0]}"
+
+            logger.error(f"Download error: {error_msg}")
+            self.after(0, lambda: self.status_label.configure(text=user_msg, text_color="#c92a2a"))
+            self.after(0, lambda: messagebox.showerror("Download Error", f"YouTube-DLP encountered an error after {attempt} attempt(s):\n\n{user_msg}"))
+            # Record failed download attempt
+            metrics.record_download_attempt(False)
 
             # If we haven't exhausted attempts, retry. Apply fallback on next attempt if not already using it.
             if attempt < retry_limit:
@@ -660,17 +891,95 @@ class MegaDownloader(ctk.CTk):
                 self.after(500, lambda: threading.Thread(target=self.run_download, kwargs={'retry_with_fallback': next_fallback, 'attempt': attempt + 1}, daemon=True).start())
                 return
 
-            # Exhausted retries: present final failure to user
-            if isinstance(e, yt_dlp.utils.DownloadError):
-                self.after(0, lambda: self.status_label.configure(text="Download Failed! Check URL or availability.", text_color="#c92a2a"))
-                self.after(0, lambda: messagebox.showerror("Download Error", f"YouTube-DLP encountered an error after {retry_limit} attempts:\n\n{str(e).split(';')[0]}"))
-            elif isinstance(e, ValueError):
-                self.after(0, lambda: self.status_label.configure(text="Invalid Input!", text_color="#c92a2a"))
-                self.after(0, lambda: messagebox.showwarning("Input Error", str(e)))
+        except requests.exceptions.RequestException as re:
+            # Handle network-specific errors
+            if isinstance(re, requests.exceptions.Timeout):
+                user_msg = "Network timeout. Please check your connection and try again."
+            elif isinstance(re, requests.exceptions.ConnectionError):
+                user_msg = "Connection failed. Please check your internet connection."
+            elif isinstance(re, requests.exceptions.HTTPError):
+                if hasattr(re, 'response') and re.response is not None:
+                    if re.response.status_code == 429:
+                        user_msg = "Rate limit exceeded. Please wait before trying again."
+                    elif re.response.status_code >= 500:
+                        user_msg = "Server error. Please try again later."
+                    else:
+                        user_msg = f"HTTP error {re.response.status_code}. Please check the URL and try again."
+                else:
+                    user_msg = f"HTTP error: {str(re)}"
             else:
-                logger.error(traceback.format_exc())
-                self.after(0, lambda: self.status_label.configure(text="Execution Broken! Check logs.", text_color="#c92a2a"))
-                self.after(0, lambda: messagebox.showerror("Critical Error", f"An unexpected error occurred after {retry_limit} attempts:\n{str(e)}"))
+                user_msg = f"Network error: {str(re)}"
+
+            logger.error(f"Network error: {str(re)}")
+            self.after(0, lambda: self.status_label.configure(text=user_msg, text_color="#c92a2a"))
+            self.after(0, lambda: messagebox.showerror("Network Error", f"Network error after {attempt} attempt(s):\n\n{user_msg}"))
+            # Record failed download attempt
+            metrics.record_download_attempt(False)
+
+            # If we haven't exhausted attempts, retry. Apply fallback on next attempt if not already using it.
+            if attempt < retry_limit:
+                logger.info(f"Retrying download (attempt {attempt + 1}/{retry_limit})...")
+                # Schedule next attempt in a short delay to avoid tight loops
+                next_fallback = retry_with_fallback or (attempt + 1 > 1)
+                retry_scheduled = True
+                self.after(500, lambda: threading.Thread(target=self.run_download, kwargs={'retry_with_fallback': next_fallback, 'attempt': attempt + 1}, daemon=True).start())
+                return
+
+        except OSError as ose:
+            # Handle file system errors
+            if ose.errno == errno.ENOSPC:
+                user_msg = "Insufficient disk space. Please free up space and try again."
+            elif ose.errno == errno.EACCES:
+                user_msg = "Permission denied. Please check folder permissions."
+            elif ose.errno == errno.EEXIST:
+                user_msg = "File already exists. Please choose a different location or filename."
+            else:
+                user_msg = f"File system error: {str(ose)}"
+
+            logger.error(f"File system error: {str(ose)}")
+            self.after(0, lambda: self.status_label.configure(text=user_msg, text_color="#c92a2a"))
+            self.after(0, lambda: messagebox.showerror("File System Error", f"File system error after {attempt} attempt(s):\n\n{user_msg}"))
+            # Record failed download attempt
+            metrics.record_download_attempt(False)
+
+        except ValueError as ve:
+            # Handle value errors (invalid input, etc.)
+            user_msg = f"Invalid input: {str(ve)}"
+
+            logger.error(f"Value error: {str(ve)}")
+            self.after(0, lambda: self.status_label.configure(text=user_msg, text_color="#c92a2a"))
+            self.after(0, lambda: messagebox.showwarning("Input Error", f"Input error after {attempt} attempt(s):\n\n{user_msg}"))
+            # Record failed download attempt
+            metrics.record_download_attempt(False)
+
+            # If we haven't exhausted attempts, retry. Apply fallback on next attempt if not already using it.
+            if attempt < retry_limit:
+                logger.info(f"Retrying download (attempt {attempt + 1}/{retry_limit})...")
+                # Schedule next attempt in a short delay to avoid tight loops
+                next_fallback = retry_with_fallback or (attempt + 1 > 1)
+                retry_scheduled = True
+                self.after(500, lambda: threading.Thread(target=self.run_download, kwargs={'retry_with_fallback': next_fallback, 'attempt': attempt + 1}, daemon=True).start())
+                return
+
+        except Exception as e:
+            # Handle any other unexpected exceptions
+            logger.error(f"Unexpected error: {str(e)}")
+            logger.error(traceback.format_exc())
+            self.after(0, lambda: self.status_label.configure(text="Unexpected error occurred. Check logs for details.", text_color="#c92a2a"))
+            self.after(0, lambda: messagebox.showerror("Unexpected Error", f"An unexpected error occurred after {attempt} attempt(s):\n\n{str(e)}\n\nPlease check the logs for more details."))
+            # Record failed download attempt
+            metrics.record_download_attempt(False)
+
+            # If we haven't exhausted attempts, retry. Apply fallback on next attempt if not already using it.
+            if attempt < retry_limit:
+                logger.info(f"Retrying download (attempt {attempt + 1}/{retry_limit})...")
+                # Schedule next attempt in a short delay to avoid tight loops
+                next_fallback = retry_with_fallback or (attempt + 1 > 1)
+                retry_scheduled = True
+                self.after(500, lambda: threading.Thread(target=self.run_download, kwargs={'retry_with_fallback': next_fallback, 'attempt': attempt + 1}, daemon=True).start())
+                return
+
+        # Exhausted retries: final cleanup handled in finally block
         finally:
             if not retry_scheduled:
                 self.after(0, lambda: self.speed_lbl.configure(text="Speed: --"))
@@ -736,22 +1045,28 @@ class MegaDownloader(ctk.CTk):
                 self.after(0, lambda: self.update_btn.configure(state="disabled", text="Checking..."))
 
                 api_url = f"https://api.github.com/repos/{GITHUB_REPO}/releases"
-                # Simple retry loop for transient network errors
+                # Improved retry loop with exponential backoff and jitter
                 releases = None
-                attempts = 0
-                while attempts < 3:
+                max_attempts = 3
+                base_delay = 1  # Start with 1 second
+                for attempt in range(max_attempts):
                     try:
                         response = requests.get(api_url, timeout=12)
                         response.raise_for_status()
                         releases = response.json()
                         break
                     except requests.exceptions.RequestException as re:
-                        attempts += 1
-                        logger.warning(f"Update check network attempt {attempts} failed: {re}")
-                        time.sleep(1 + attempts)
+                        if attempt == max_attempts - 1:  # Last attempt
+                            raise  # Re-raise the exception to be caught by outer handler
+                        # Calculate delay with exponential backoff and jitter
+                        delay = base_delay * (2 ** attempt) + random.uniform(0, 1)
+                        logger.warning(f"Update check attempt {attempt + 1} failed: {re}. Retrying in {delay:.1f}s...")
+                        time.sleep(delay)
                 if releases is None:
+                    # This shouldn't happen due to the exception handling above, but just in case
                     logger.error("Update check failed after retries")
-                    self._run_in_main_thread(messagebox.showerror, "Update Error", "Could not check for updates. Please check your internet connection and try again.")
+                    self.after(0, lambda: self.status_label.configure(text="Update check failed - could not retrieve release information", text_color="#c92a2a"))
+                    self.after(0, lambda: messagebox.showerror("Update Error", "Could not check for updates. Please check your internet connection and try again."))
                     return
 
                 channel = self.settings_mgr.get("update_channel", "stable")
@@ -787,6 +1102,8 @@ class MegaDownloader(ctk.CTk):
                 latest_version = chosen.get('tag_name', VERSION)
                 if latest_version == VERSION:
                     self._run_in_main_thread(messagebox.showinfo, "Update Check", f"You are running the latest version ({VERSION}) for channel '{channel}'.")
+                    # Record successful update check
+                    metrics.record_update_check(True)
                     return
 
                 # Find an .exe asset to download (prefer Setup- or YT-Downloader)
@@ -825,6 +1142,7 @@ class MegaDownloader(ctk.CTk):
                 # Ask user for consent to download and install
                 proceed = self._run_in_main_thread(messagebox.askyesno, "Update Available", f"Version {latest_version} is available on channel '{channel}'.\n\nDo you want to download and install it now?")
                 if not proceed:
+                    # User cancelled - this is not a failure, just a choice
                     return
 
                 # Download to temp file (same dir as target exe for atomic replace)
@@ -937,9 +1255,13 @@ class MegaDownloader(ctk.CTk):
                     if launched:
                         # Inform and exit so installer can update application files
                         self._run_in_main_thread(messagebox.showinfo, "Installer Launched", "The installer was launched. The application will now exit to allow installation.")
+                        # Record successful update check
+                        metrics.record_update_check(True)
                         self.after(100, lambda: self.quit())
                     else:
                         self._run_in_main_thread(messagebox.showerror, "Update Error", "Failed to launch updater or installer. Please run the downloaded installer manually.")
+                        # Record failed update check
+                        metrics.record_update_check(False)
 
                 except Exception as dexc:
                     logger.exception(f"Update download/install failed: {dexc}")
@@ -949,10 +1271,14 @@ class MegaDownloader(ctk.CTk):
                             os.remove(tmp_path)
                     except Exception:
                         pass
+                    # Record failed update check
+                    metrics.record_update_check(False)
 
             except Exception as e:
                 logger.error(f"Update check failed: {e}")
                 self._run_in_main_thread(messagebox.showerror, "Update Error", "Could not check for updates. Please check your internet connection.")
+                # Record failed update check
+                metrics.record_update_check(False)
             finally:
                 self.after(0, lambda: self.update_btn.configure(state="normal", text="Check for Updates"))
 
@@ -969,7 +1295,9 @@ class MegaDownloader(ctk.CTk):
             "post_action": self.post_action_menu.get(),
             "playlist_enabled": self.playlist_switch.get() == 1,
             "subtitles_enabled": self.sub_switch.get() == 1,
-            "no_ffmpeg_enabled": self.compat_switch.get() == 1
+            "no_ffmpeg_enabled": self.compat_switch.get() == 1,
+            "theme_id": self.settings_mgr.get("theme_id", "indigo"),
+            "theme_mode": self.appearance_mode.lower()
         }
         # Advanced settings persisted
         try:
@@ -981,6 +1309,20 @@ class MegaDownloader(ctk.CTk):
         except Exception:
             settings["telemetry_opt_in"] = self.settings_mgr.get("telemetry_opt_in", False)
         self.settings_mgr.save_settings(settings)
+
+    def _show_metrics(self):
+        """Show current metrics for debugging purposes"""
+        stats = metrics.get_stats()
+        msg = (
+            f"Application Metrics:\n"
+            f"Uptime: {stats['uptime_seconds']:.1f} seconds\n"
+            f"Download attempts: {stats['download_attempts']} "
+            f"(Success rate: {stats['download_success_rate']:.1%})\n"
+            f"Update checks: {stats['update_checks']} "
+            f"(Success rate: {stats['update_success_rate']:.1%})"
+        )
+        logger.info(f"Metrics: {msg}")
+        messagebox.showinfo("Application Metrics", msg)
 
     def on_closing(self):
         self.save_current_settings()
@@ -994,3 +1336,8 @@ if __name__ == "__main__":
     except Exception as e:
         logger.critical(f"Unhandled exception: {e}")
         logger.critical(traceback.format_exc())
+# Added by AI assistant to verify edit
+# Added by AI assistant to verify edit
+# Added by AI assistant to verify edit
+# Added by AI assistant to verify edit
+# Added by AI assistant to verify edit

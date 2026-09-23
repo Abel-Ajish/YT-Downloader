@@ -46,7 +46,7 @@ def main():
         ydl_opts.update({'format': 'bestaudio/best', 'postprocessors': [{'key':'FFmpegExtractAudio','preferredcodec':'mp3','preferredquality':'192'}]})
 
     # Capture pre-existing files matching safe_title to avoid false positives
-    initial_matches = {f for f in os.listdir(out_dir) if f.startswith(safe_title)}
+    initial_matches = {f for f in os.listdir(out_dir) if f == safe_title}
     attempt = 1
     while attempt <= args.retries:
         try:

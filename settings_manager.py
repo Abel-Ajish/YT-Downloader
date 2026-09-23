@@ -44,9 +44,11 @@ class SettingsManager:
 
     def save_settings(self, settings):
         new_settings = {**self.settings, **settings}
+        temp_file = None
 
-        temp_file = self.settings_file.with_suffix('.tmp')
         try:
+            # Create temp file in same directory for atomic move
+            temp_file = self.settings_file.with_suffix('.tmp')
             # Write to a temp file first, then atomically replace
             with open(temp_file, 'w', encoding='utf-8') as f:
                 json.dump(new_settings, f, indent=4, ensure_ascii=False)
@@ -65,6 +67,14 @@ class SettingsManager:
                 self.settings = new_settings
             except Exception as exc2:
                 logger.critical(f"Failed to write settings fallback: {exc2}")
+                raise  # Re-raise so caller knows it failed
+        finally:
+            # Clean up temp file if it still exists
+            if temp_file and temp_file.exists():
+                try:
+                    os.unlink(str(temp_file))
+                except OSError:
+                    pass  # Best effort cleanup
 
     def get(self, key, default=None):
         return self.settings.get(key, default if default is not None else self.defaults.get(key))

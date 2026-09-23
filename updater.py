@@ -95,54 +95,60 @@ def replace_file_atomic(new_path: Path, target_path: Path, max_wait: int = 60) -
         except FileNotFoundError:
             # If new_path disappeared, fail fast
             raise
-        except Exception:
-            # For other errors, re-raise
-            raise
+        # Any other unexpected exception propagates naturally
 
 
-def wait_for_pid_exit(pid: int, timeout: int = 60) -> None:
+def wait_for_pid_exit(pid: int, timeout: int = 60) -> bool:
     """Wait for a process id to exit, with a timeout.
 
-    This is a polite wait; if psutil isn't available we poll using os.kill on POSIX and
-    a Windows-specific approach for Windows.
+    Returns True if the process exited within the timeout, False otherwise.
     """
-    deadline = time.time() + timeout
     if pid <= 0:
-        return
+        return True
+
+    deadline = time.time() + timeout
 
     if os.name == 'nt':
-        # On Windows, try OpenProcess + WaitForSingleObject via ctypes
+        # On Windows, use WaitForSingleObject for efficient waiting
         try:
-            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-            PROCESS_SYNCHRONIZE = 0x00100000
-            handle = ctypes.windll.kernel32.OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            import ctypes
+            kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+            SYNCHRONIZE = 0x00100000
+            PROCESS_QUERY_INFORMATION = 0x0400
+
+            handle = kernel32.OpenProcess(SYNCHRONIZE | PROCESS_QUERY_INFORMATION, False, ctypes.c_ulong(pid))
             if handle:
-                # Wait for the process handle to be signaled (process exit)
-                INFINITE = 0xFFFFFFFF
-                # Wait in short intervals so we can timeout
-                while time.time() < deadline:
-                    res = ctypes.windll.kernel32.WaitForSingleObject(handle, 1000)  # 1 second
-                    if res == 0:  # WAIT_OBJECT_0
-                        ctypes.windll.kernel32.CloseHandle(handle)
-                        return
-                ctypes.windll.kernel32.CloseHandle(handle)
+                # Wait for process termination with timeout
+                result = kernel32.WaitForSingleObject(
+                    handle,
+                    int((deadline - time.time()) * 1000)  # Convert to milliseconds, clamp to max
+                )
+                kernel32.CloseHandle(handle)
+                return result == 0  # WAIT_OBJECT_0 means process terminated
         except Exception:
-            # Fallback to polling
+            # Fall back to polling method below
             pass
-    # POSIX or fallback: poll
+
+    # Fallback polling method with exponential backoff
+    delay = 0.1  # Start with 100ms
+    max_delay = 2.0  # Cap at 2 seconds
+
     while time.time() < deadline:
         try:
-            # signal 0 checks for existence on POSIX; on Windows it will raise OSError
+            # signal 0 checks for existence on POSIX; on Windows it will raise OSError if process doesn't exist
             os.kill(pid, 0)
+            # Process still exists, wait a bit
+            time.sleep(min(delay, max_delay))
+            delay = min(delay * 1.5, max_delay)  # Exponential backoff
         except OSError:
-            return
+            # Process no longer exists
+            return True
         except Exception:
-            # On Windows, os.kill may raise; try using tasklist as last resort
-            try:
-                subprocess.check_output(['tasklist', '/FI', f'PID eq {pid}'])
-            except Exception:
-                return
-        time.sleep(1)
+            # Other error, assume process is gone to avoid hanging
+            return True
+
+    # Timeout exceeded
+    return False
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -171,10 +177,8 @@ def main(argv: list[str] | None = None) -> int:
 
     # Optionally wait for provided PID to exit
     if args.wait_pid:
-        try:
-            wait_for_pid_exit(args.wait_pid, timeout=args.timeout)
-        except Exception as e:
-            print(f"Timeout waiting for process {args.wait_pid} to exit: {e}", file=sys.stderr)
+        if not wait_for_pid_exit(args.wait_pid, timeout=args.timeout):
+            print(f"Timeout waiting for process {args.wait_pid} to exit after {args.timeout} seconds", file=sys.stderr)
 
     # Try to replace the file atomically
     try:
