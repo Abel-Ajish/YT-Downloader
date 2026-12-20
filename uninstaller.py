@@ -35,15 +35,16 @@ def shortcuts_to_remove():
 def remove_shortcuts():
     """Remove desktop/start-menu shortcuts and the (then empty) Start Menu folder."""
     removed = []
-    for path in shortcuts_to_remove():
+    shortcuts = shortcuts_to_remove()
+    for path in shortcuts:
         try:
             if path.exists():
                 path.unlink()
                 removed.append(path)
         except OSError:
             pass
-    folder = path.parent if shortcuts_to_remove() else None
-    if folder is not None:
+    if len(shortcuts) > 1:
+        folder = shortcuts[1].parent
         try:
             folder.rmdir()  # only succeeds when empty
         except OSError:
@@ -73,57 +74,21 @@ def schedule_self_delete(directory: Path):
     if platform.system() != "Windows":
         return False
     try:
-        # Pass install path via env var; wait for uninstaller.exe to exit before deleting directory
-        import subprocess, os, time as _time
+        import subprocess, os
         env = dict(os.environ)
         env["_uninstall_dir"] = str(directory)
-        # First, try to wait for uninstaller.exe to exit with bounded retry
-        uninstaller_path = directory / "uninstaller.exe"
-        proc = subprocess.Popen(
-            ["cmd", "/c", "timeout /t 2 /nobreak >nul & rmdir /s /q %_uninstall_dir%"],
+        env["_uninstaller_pid"] = str(os.getpid())
+        # Safely quoted path, waiting for parent PID to exit before rmdir
+        cmd = 'for /l %i in (1,1,30) do (tasklist /FI "PID eq %_uninstaller_pid%" 2>nul | findstr /I "%_uninstaller_pid%" >nul || goto :del) & timeout /t 1 /nobreak >nul\n:del\nrmdir /s /q "%_uninstall_dir%"'
+        subprocess.Popen(
+            ["cmd", "/c", cmd],
             creationflags=0x00000008,  # DETACHED_PROCESS
             close_fds=True,
             env=env,
         )
-        # Retry deletion of directory for up to 10 seconds after process starts
-        _deadline = _time.time() + 10
-        while _time.time() < _deadline:
-            try:
-                # Check if uninstaller.exe is still running
-                running = False
-                try:
-                    subprocess.run(
-                        ["tasklist", "/FI", "IMAGE eq uninstaller.exe", "/FO", "LIST"],
-                        capture_output=True, timeout=3,
-                    )
-                    running = True
-                except Exception:
-                    pass
-                if not running:
-                    # Give a moment for file locks to release
-                    _time.sleep(0.5)
-                    # Try to remove the directory
-                    try:
-                        directory.rmdir()
-                        break
-                    except OSError:
-                        pass
-                else:
-                    # Wait a bit and retry
-                    _time.sleep(1)
-            except Exception:
-                pass
-        # Final attempt to remove the directory
-        try:
-            directory.rmdir()
-        except OSError:
-            pass
+        return True
     except Exception:
-        # Last resort: just try rmdir
-        try:
-            directory.rmdir()
-        except OSError:
-            pass
+        return False
 
 
 def run_uninstaller():
