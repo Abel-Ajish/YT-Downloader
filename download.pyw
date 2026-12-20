@@ -13,7 +13,7 @@ import requests
 import tempfile
 import hashlib
 import sys
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import urlparse
 try:
     import idna
     HAS_IDNA = True
@@ -40,78 +40,27 @@ class DownloadCancelledError(Exception):
 
 
 def is_valid_youtube_url(url: str) -> bool:
-    """Validate YouTube URL with IDN (Internationalized Domain Name) support.
-
-    Args:
-        url: URL string to validate
-
-    Returns:
-        bool: True if valid YouTube URL, False otherwise
-    """
+    """Validate that *url* has an exact allow-listed YouTube hostname."""
     try:
         if not url or not isinstance(url, str):
             return False
-
         url = url.strip()
         if not url:
             return False
 
-        # Parse the URL
+        if not url.startswith(('http://', 'https://')):
+            url = 'http://' + url
+
         parsed = urlparse(url)
-
-        # Check if it's a valid URL scheme
-        if parsed.scheme not in ('http', 'https', ''):
+        if parsed.scheme not in ('http', 'https') or not parsed.hostname:
             return False
 
-        # Handle empty scheme (like "www.youtube.com/watch?v=...")
-        if not parsed.scheme:
-            if not parsed.netloc.startswith('www.youtube.com') and not parsed.netloc.startswith('youtu.be'):
-                return False
-            # Assume http for empty scheme
-            parsed = urlparse('http://' + url)
-        elif not parsed.netloc:
-            return False
-
-        # Handle IDN (Internationalized Domain Names)
-        hostname = parsed.hostname
-        if hostname:
-            try:
-                # Convert to ASCII if needed (IDN -> punycode)
-                if HAS_IDNA:
-                    ascii_hostname = idna.encode(hostname).decode('ascii')
-                else:
-                    # Fallback if idna is not available
-                    ascii_hostname = hostname
-
-                # Reconstruct netloc with potential port
-                if parsed.port:
-                    netloc = f"{ascii_hostname}:{parsed.port}"
-                else:
-                    netloc = ascii_hostname
-            except Exception:
-                # If IDN encoding fails, use as-is
-                netloc = parsed.netloc
+        if HAS_IDNA:
+            hostname = idna.encode(parsed.hostname).decode('ascii').lower()
         else:
-            netloc = parsed.netloc
+            hostname = parsed.hostname.lower()
 
-        # Reconstruct URL for validation
-        normalized_url = urlunparse((
-            parsed.scheme or 'http',
-            netloc,
-            parsed.path,
-            parsed.params,
-            parsed.query,
-            parsed.fragment
-        )).lower()
-
-        # Check if it's a YouTube URL (accept all host variants: www, m, non-www, youtu.be)
-        valid_hosts = (
-            'http://youtube.com/', 'https://youtube.com/',
-            'http://www.youtube.com/', 'https://www.youtube.com/',
-            'http://m.youtube.com/', 'https://m.youtube.com/',
-            'http://youtu.be/', 'https://youtu.be/',
-        )
-        return normalized_url.startswith(valid_hosts)
+        return hostname in {'youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be'}
     except Exception:
         return False
 
@@ -539,6 +488,13 @@ class MegaDownloader(ctk.CTk):
         self._cancel_event.set()
         self.status_label.configure(text="Cancelling\u2026", text_color="#e8590c")
 
+    def _cancel_if_requested(self):
+        """Update the UI once if cancellation was requested and return True."""
+        if self._cancel_event.is_set():
+            self.after(0, lambda: self.status_label.configure(text="Download cancelled.", text_color="#e8590c"))
+            return True
+        return False
+
     def _poll_clipboard(self):
         """Auto-detect a copied YouTube link and fill the URL field."""
         if self._ui_closed or getattr(self, "_download_in_progress", False) or self._current_step != 1:
@@ -860,7 +816,7 @@ class MegaDownloader(ctk.CTk):
             self._go_to_step2()
             return
         # --- Active-job guard: reject new start before clearing previous job ---
-        if not self._cancel_event.is_set() and self._download_in_progress:
+        if self._download_in_progress:
             self.status_label.configure(
                 text="A download is already in progress. Wait for it to complete or cancel it first.",
                 text_color="#c92a2a")
@@ -998,11 +954,16 @@ class MegaDownloader(ctk.CTk):
                     raise ValueError("Invalid URL format. Please provide a valid YouTube link.")
 
                 info = ydl.extract_info(url, download=True)
-                
+
+                if self._cancel_if_requested():
+                    return
+
                 if info is None:
                     raise yt_dlp.utils.DownloadError("Failed to extract video information.")
 
                 if 'entries' in info:
+                    if self._cancel_if_requested():
+                        return
                     self.after(0, lambda: self.status_label.configure(text="Playlist Download Successful!", text_color="#2b8a3e"))
                     self.save_to_history(info.get('title', f"Playlist: {url[:20]}..."), url=url)
                     self.perform_post_action(save_dir, action=request["post_action"])
@@ -1038,9 +999,6 @@ class MegaDownloader(ctk.CTk):
                                         if os.path.getmtime(fp) > now - 5:  # modified within last 5 seconds
                                             possible_files.append(f)
                                     except OSError:
-                                        if self._cancel_event.is_set():
-                                            self.after(0, lambda: self.status_label.configure(text="Download cancelled.", text_color="#e8590c"))
-                                            return
                                         pass
                             if possible_files:
                                 # Sort by modification time, newest first
@@ -1072,13 +1030,14 @@ class MegaDownloader(ctk.CTk):
                         if size == 0:
                             raise IOError("Downloaded file has zero size")
                     except Exception as fexc:
-                        if self._cancel_event.is_set():
-                            self.after(0, lambda: self.status_label.configure(text="Download cancelled.", text_color="#e8590c"))
+                        if self._cancel_if_requested():
                             return
                         logger.warning(f"Download verification failed for {file_path}: {fexc}")
                         raise
 
                     # Success
+                    if self._cancel_if_requested():
+                        return
                     self.after(0, lambda: self.status_label.configure(text="Finished! Task Complete.", text_color="#2b8a3e"))
                     # Use the original (unsanitized) title in history for readability
                     self.save_to_history(original_title, url=url)
@@ -1087,8 +1046,7 @@ class MegaDownloader(ctk.CTk):
                     metrics.record_download_attempt(True)
                     
         except yt_dlp.utils.DownloadError as de:
-            if self._cancel_event.is_set():
-                self.after(0, lambda: self.status_label.configure(text="Download cancelled.", text_color="#e8590c"))
+            if self._cancel_if_requested():
                 return
             # Handle specific download errors with user guidance
             error_msg = str(de)
@@ -1113,6 +1071,8 @@ class MegaDownloader(ctk.CTk):
 
             # If we haven't exhausted attempts, retry. Apply fallback on next attempt if not already using it.
             if attempt < retry_limit:
+                if self._cancel_if_requested():
+                    return
                 logger.info(f"Retrying download (attempt {attempt + 1}/{retry_limit})...")
                 # Schedule next attempt in a short delay to avoid tight loops
                 next_fallback = retry_with_fallback or (attempt + 1 > 1)
@@ -1121,8 +1081,7 @@ class MegaDownloader(ctk.CTk):
                 return
 
         except requests.exceptions.RequestException as re:
-            if self._cancel_event.is_set():
-                self.after(0, lambda: self.status_label.configure(text="Download cancelled.", text_color="#e8590c"))
+            if self._cancel_if_requested():
                 return
             # Handle network-specific errors
             if isinstance(re, requests.exceptions.Timeout):
@@ -1150,6 +1109,8 @@ class MegaDownloader(ctk.CTk):
 
             # If we haven't exhausted attempts, retry. Apply fallback on next attempt if not already using it.
             if attempt < retry_limit:
+                if self._cancel_if_requested():
+                    return
                 logger.info(f"Retrying download (attempt {attempt + 1}/{retry_limit})...")
                 # Schedule next attempt in a short delay to avoid tight loops
                 next_fallback = retry_with_fallback or (attempt + 1 > 1)
@@ -1158,8 +1119,7 @@ class MegaDownloader(ctk.CTk):
                 return
 
         except OSError as ose:
-            if self._cancel_event.is_set():
-                self.after(0, lambda: self.status_label.configure(text="Download cancelled.", text_color="#e8590c"))
+            if self._cancel_if_requested():
                 return
             # Handle file system errors
             if ose.errno == errno.ENOSPC:
@@ -1178,8 +1138,7 @@ class MegaDownloader(ctk.CTk):
             metrics.record_download_attempt(False)
 
         except ValueError as ve:
-            if self._cancel_event.is_set():
-                self.after(0, lambda: self.status_label.configure(text="Download cancelled.", text_color="#e8590c"))
+            if self._cancel_if_requested():
                 return
             # Handle value errors (invalid input, etc.)
             user_msg = f"Invalid input: {str(ve)}"
@@ -1192,6 +1151,8 @@ class MegaDownloader(ctk.CTk):
 
             # If we haven't exhausted attempts, retry. Apply fallback on next attempt if not already using it.
             if attempt < retry_limit:
+                if self._cancel_if_requested():
+                    return
                 logger.info(f"Retrying download (attempt {attempt + 1}/{retry_limit})...")
                 # Schedule next attempt in a short delay to avoid tight loops
                 next_fallback = retry_with_fallback or (attempt + 1 > 1)
@@ -1200,8 +1161,7 @@ class MegaDownloader(ctk.CTk):
                 return
 
         except Exception as e:
-            if self._cancel_event.is_set():
-                self.after(0, lambda: self.status_label.configure(text="Download cancelled.", text_color="#e8590c"))
+            if self._cancel_if_requested():
                 return
             # Handle any other unexpected exceptions
             logger.error(f"Unexpected error: {str(e)}")
@@ -1213,6 +1173,8 @@ class MegaDownloader(ctk.CTk):
 
             # If we haven't exhausted attempts, retry. Apply fallback on next attempt if not already using it.
             if attempt < retry_limit:
+                if self._cancel_if_requested():
+                    return
                 logger.info(f"Retrying download (attempt {attempt + 1}/{retry_limit})...")
                 # Schedule next attempt in a short delay to avoid tight loops
                 next_fallback = retry_with_fallback or (attempt + 1 > 1)
@@ -1252,6 +1214,8 @@ class MegaDownloader(ctk.CTk):
             messagebox.showerror("Error", f"Could not open the {'folder' if is_folder else 'file'}.\n{str(e)}")
 
     def perform_post_action(self, file_path, action=None):
+        if self._cancel_event.is_set():
+            return
         if action is None:
             action = self.post_action_menu.get()
         if action == "Open File":

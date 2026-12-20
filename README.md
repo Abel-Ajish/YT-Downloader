@@ -14,7 +14,7 @@ A production-ready, high-performance YouTube downloader with a modern guided UI,
 - **Smart Clipboard Auto-Detection**: Automatically detects copied YouTube links and prefills the URL field.
 - **Advanced Theme System**: Choose from 6 professionally crafted accent color presets (**Indigo**, **Teal**, **Amber**, **Rose**, **Emerald**, **Slate**) alongside native Light and Dark mode support.
 - **Headless CLI Support**: Full-featured command-line interface (`cli.py`) for automated downloads, audio-only extraction, and thumbnail fetching.
-- **Enterprise-Grade Updater & Installer**: Staged downloads with SHA-256 checksum integrity verification, atomic executable replacement via a standalone helper, and a clean uninstaller with Start Menu cleanup.
+- **Updater & Installer**: Staged downloads with SHA-256 checksum integrity verification, atomic executable replacement via a standalone helper, and a clean uninstaller with Start Menu cleanup.
 
 ---
 
@@ -42,7 +42,7 @@ A production-ready, high-performance YouTube downloader with a modern guided UI,
 - **Background Worker Pool**: Keeps the UI 100% responsive during heavy network operations.
 - **Hardened Retries & Fallback**: Automatic safe-mode fallback and request snapshot replay on failure.
 - **Disk Space Check**: Validates free space before starting downloads.
-- **Mid-Flight Cancellation**: Abort active downloads instantly; yt-dlp reuses any partial .part data, leaving no waste.
+- **Mid-Flight Cancellation**: Stop future download work; partial .part files may remain and can be reused or cleaned up manually.
 
 ### 🛠️ Automation & Post-Actions
 - Automatically open files, open folders, or **shutdown your PC** when downloads complete.
