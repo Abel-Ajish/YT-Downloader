@@ -207,10 +207,12 @@ class MegaDownloader(ctk.CTk):
         # --- BINDINGS ---
         self.bind("<Control-s>", lambda e: self.trigger_download())
         self.bind("<Control-o>", lambda e: self.choose_folder())
+        self.bind("<Escape>", lambda e: self._set_step(1))
         
         # --- INITIAL CHECKS ---
         self.after(100, self._initial_checks)
         self.after(2500, self._poll_clipboard)
+        self.after(50, self.url_entry.focus_set)
 
     def _initial_checks(self):
         """Perform first-run checks."""
@@ -245,7 +247,7 @@ class MegaDownloader(ctk.CTk):
         self.header_frame = ctk.CTkFrame(self.main_container, fg_color="transparent")
         self.header_frame.pack(pady=(10, 2), fill="x", padx=40)
 
-        self.title_lbl = ctk.CTkLabel(self.header_frame, text="Youtube Audio/Video Downloader", font=("Arial", 18, "bold"))
+        self.title_lbl = ctk.CTkLabel(self.header_frame, text="Youtube Audio/Video Downloader", font=("Arial", 21, "bold"))
         self.title_lbl.pack(side="left")
 
         # Theme controls: light/dark switch + palette picker
@@ -270,17 +272,25 @@ class MegaDownloader(ctk.CTk):
         self.update_btn = ctk.CTkButton(self.top_info_frame, text="Check for Updates", width=120, height=24, font=("Arial", 10, "bold"), command=self.check_updates)
         self.update_btn.pack(side="right")
 
-        self.step_lbl = ctk.CTkLabel(self.main_container, text="Step 1 of 3: Paste a link", font=("Arial", 11, "bold"), text_color="gray")
-        self.step_lbl.pack(pady=(2, 0))
+        self.step_frame = ctk.CTkFrame(self.main_container, fg_color="transparent")
+        self.step_frame.pack(pady=(2, 6))
+        self._step_pills = []
+        for _txt in ("1    Paste a link", "2    Choose options", "3    Download"):
+            _pill = ctk.CTkLabel(self.step_frame, text=_txt, font=("Arial", 11, "bold"),
+                                 corner_radius=12, fg_color=("gray85", "gray25"),
+                                 text_color=("gray45", "gray65"), padx=14, pady=5)
+            _pill.pack(side="left", padx=4)
+            self._step_pills.append(_pill)
 
         # 1. URL Input Section
         self.url_label = ctk.CTkLabel(self.main_container, text="YouTube URL Link:", font=("Arial", 11, "bold"))
         self.url_label.pack(anchor="w", padx=40, pady=(5, 0))
         
-        self.url_entry = ctk.CTkEntry(self.main_container, placeholder_text="https://www.youtube.com/watch?v=...", height=28)
+        self.url_entry = ctk.CTkEntry(self.main_container, placeholder_text="https://www.youtube.com/watch?v=...", height=40, font=("Arial", 13), corner_radius=8)
         self.url_entry.pack(pady=2, padx=40, fill="x")
         self.url_entry.bind("<KeyRelease>", self.on_url_change)
         self.url_entry.bind("<<Paste>>", lambda e: self.after(10, self.on_url_change))
+        self.url_entry.bind("<Return>", lambda e: self._go_to_step2())
 
         # 1.5 Metadata Preview Section
         self.preview_frame = ctk.CTkFrame(self.main_container, fg_color="transparent", height=60)
@@ -319,26 +329,26 @@ class MegaDownloader(ctk.CTk):
         self.nav_frame = ctk.CTkFrame(self.main_container, fg_color="transparent")
         self.nav_frame.pack(pady=(4, 2), padx=40, fill="x")
 
-        self.continue_btn = ctk.CTkButton(self.nav_frame, text="Continue to options \u2192", height=36, font=("Arial", 12, "bold"), command=self._go_to_step2)
+        self.continue_btn = ctk.CTkButton(self.nav_frame, text="Continue to options \u2192", height=44, font=("Arial", 13, "bold"), corner_radius=8, command=self._go_to_step2)
         self.continue_btn.pack(side="left", fill="x", expand=True, padx=(0, 6))
 
-        self.back_btn = ctk.CTkButton(self.nav_frame, text="\u2190 Back to link", height=36, width=150, fg_color=("gray85", "gray25"), text_color=("black", "white"), command=lambda: self._set_step(1))
+        self.back_btn = ctk.CTkButton(self.nav_frame, text="\u2190 Back to link", height=44, width=160, corner_radius=8, fg_color=("gray85", "gray25"), text_color=("black", "white"), command=lambda: self._set_step(1))
         # Hidden until step 2 (managed by _set_step)
 
         # 3. Features & Settings Dashboard
-        self.settings_frame = ctk.CTkFrame(self.main_container)
+        self.settings_frame = ctk.CTkFrame(self.main_container, fg_color=("gray90", "gray18"), corner_radius=12, border_width=1, border_color=("gray76", "gray30"))
         self.settings_frame.pack(pady=5, padx=40, fill="x")
 
         self.left_frame = ctk.CTkFrame(self.settings_frame, fg_color="transparent")
         self.left_frame.pack(side="left", fill="both", expand=True, padx=10, pady=10)
 
-        self.type_label = ctk.CTkLabel(self.left_frame, text="Output Type:", font=("Arial", 10, "bold"))
+        self.type_label = ctk.CTkLabel(self.left_frame, text="Output Type:", font=("Arial", 11, "bold"))
         self.type_label.pack(anchor="w")
         self.type_menu = ctk.CTkOptionMenu(self.left_frame, values=["Video (.MP4/.MKV)", "Audio Only (.MP3/.M4A)", "Thumbnail Only (.JPG)"], command=self.toggle_type, height=26)
         self.type_menu.set(self.settings_mgr.get("last_type"))
         self.type_menu.pack(fill="x", pady=(0, 10))
 
-        self.quality_label = ctk.CTkLabel(self.left_frame, text="Quality:", font=("Arial", 10, "bold"))
+        self.quality_label = ctk.CTkLabel(self.left_frame, text="Quality:", font=("Arial", 11, "bold"))
         self.quality_label.pack(anchor="w")
         self.quality_menu = ctk.CTkOptionMenu(self.left_frame, values=["Best Available", "1080p (FHD)", "720p (HD)", "480p", "360p"], height=26)
         self.quality_menu.set(self.settings_mgr.get("last_quality"))
@@ -360,7 +370,7 @@ class MegaDownloader(ctk.CTk):
         self.adv_toggle_btn = ctk.CTkButton(self.adv_header, text="▶ Show Advanced Settings", width=200, height=24, font=("Arial", 10, "bold"), fg_color=("gray85", "gray25"), text_color=("black", "white"), hover_color=("gray75", "gray35"), border_width=1, command=self.toggle_advanced)
         self.adv_toggle_btn.pack(anchor="center")
 
-        self.adv_frame = ctk.CTkFrame(self.main_container)
+        self.adv_frame = ctk.CTkFrame(self.main_container, fg_color=("gray90", "gray18"), corner_radius=12, border_width=1, border_color=("gray76", "gray30"))
         # self.adv_frame is NOT packed by default
         
         self.adv_content = ctk.CTkFrame(self.adv_frame, fg_color="transparent")
@@ -426,15 +436,15 @@ class MegaDownloader(ctk.CTk):
         # Use theme-aware colors for the primary download button
         btn_fg = ctk.ThemeManager.theme.get("CTkButton", {}).get("fg_color", ["#2b8a3e"])[0]
         btn_hover = ctk.ThemeManager.theme.get("CTkButton", {}).get("hover_color", ["#237032"])[0]
-        self.download_btn = ctk.CTkButton(self.main_container, text="⚡ EXECUTE DOWNLOAD TASK", font=("Arial", 14, "bold"), height=45,
+        self.download_btn = ctk.CTkButton(self.main_container, text="⚡ EXECUTE DOWNLOAD TASK", font=("Arial", 14, "bold"), height=48, corner_radius=10,
                                           fg_color=btn_fg, hover_color=btn_hover, command=self.trigger_download)
         self.download_btn.pack(pady=2, padx=40, fill="x")
 
-        self.cancel_btn = ctk.CTkButton(self.main_container, text="\u2716 Cancel Download", height=32, font=("Arial", 11, "bold"), fg_color="#c92a2a", hover_color="#a61e1e", command=self.cancel_download)
+        self.cancel_btn = ctk.CTkButton(self.main_container, text="\u2716 Cancel Download", height=38, font=("Arial", 12, "bold"), corner_radius=8, fg_color="#c92a2a", hover_color="#a61e1e", command=self.cancel_download)
         self.cancel_btn.pack(pady=2, padx=40, fill="x")
         self.cancel_btn.pack_forget()
 
-        self.progress_bar = ctk.CTkProgressBar(self.main_container, height=12)
+        self.progress_bar = ctk.CTkProgressBar(self.main_container, height=16, corner_radius=8)
         self.progress_bar.pack(pady=5, padx=40, fill="x")
         self.progress_bar.set(0)
 
@@ -450,11 +460,22 @@ class MegaDownloader(ctk.CTk):
     def _set_step(self, step):
         """Step wizard: 1 = link, 2 = options, 3 = downloading."""
         self._current_step = step
-        self.step_lbl.configure(text={
-            1: "Step 1 of 3: Paste a link",
-            2: "Step 2 of 3: Choose options",
-            3: "Step 3 of 3: Downloading",
-        }[step])
+        for _i, _pill in enumerate(self._step_pills, start=1):
+            if _i == step:
+                _pill.configure(fg_color=("gray20", "gray85"), text_color=("white", "black"))
+            elif _i < step:
+                _pill.configure(fg_color=("gray70", "gray35"), text_color=("black", "white"))
+            else:
+                _pill.configure(fg_color=("gray85", "gray25"), text_color=("gray45", "gray65"))
+        if self.state() != 'zoomed':
+            try:
+                _parts = self.geometry().split('+')
+                _w = self.winfo_width() or 900
+                _x = _parts[1] if len(_parts) > 1 else 100
+                _y = _parts[2] if len(_parts) > 2 else 100
+                self.geometry(f"{_w}x{560 if step == 1 else 780}+{_x}+{_y}")
+            except Exception:
+                pass
         if step == 1:
             for w in (self.settings_frame, self.adv_header, self.adv_frame,
                       self.stats_frame, self.download_btn, self.progress_bar,
@@ -473,6 +494,13 @@ class MegaDownloader(ctk.CTk):
             self.download_btn.pack(pady=2, padx=40, fill="x", after=_after)
             self.continue_btn.pack_forget()
             self.back_btn.pack(side="right", padx=(6, 0))
+        if step == 1:
+            self.url_entry.focus_set()
+        elif step == 2:
+            try:
+                self.type_menu.focus_set()
+            except Exception:
+                pass
 
     def _go_to_step2(self):
         """Validate the pasted link, then advance to the options step."""
