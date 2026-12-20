@@ -28,7 +28,7 @@ from tkinter import filedialog, messagebox
 from logger_config import setup_logging
 from dependency_manager import check_dependencies
 from settings_manager import SettingsManager
-from utils import sanitize_filename, extract_youtube_url
+from utils import sanitize_filename, extract_youtube_url, yt_dlp_js_opts
 from theme_manager import ThemeManager, auto_load_saved_theme
 
 # Initialize logging
@@ -586,6 +586,7 @@ class MegaDownloader(ctk.CTk):
                 'no_warnings': True,
                 'extract_flat': True,
                 'skip_download': True,
+                **yt_dlp_js_opts(),
             }
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(url, download=False)
@@ -891,6 +892,7 @@ class MegaDownloader(ctk.CTk):
             'noplaylist': not get_playlist,
             'logger': logger,
             'ignoreerrors': True, # Don't crash on individual playlist item errors
+            **yt_dlp_js_opts(),
         }
 
         # Subtitle Embedder Processing Engine
@@ -1029,7 +1031,7 @@ class MegaDownloader(ctk.CTk):
                         if possible_files:
                             file_path = os.path.join(save_dir, possible_files[0])
                         else:
-                            raise FileNotFoundError(f"Could not locate the downloaded file: {os.path.basename(file_path)}")
+                            raise FileNotFoundError(f"The download produced no file ({os.path.basename(file_path)}). This usually means a network or format restriction (e.g. YouTube HTTP 403) - check your connection and try a different quality.")
                     # Verify file integrity (basic check: non-zero size)
                     try:
                         size = os.path.getsize(file_path)

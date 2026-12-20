@@ -2,7 +2,7 @@ import argparse
 import os
 import sys
 import yt_dlp
-from utils import sanitize_filename
+from utils import sanitize_filename, yt_dlp_js_opts
 
 
 def main():
@@ -21,7 +21,7 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
 
     # First extract metadata
-    meta_opts = {'quiet': True, 'no_warnings': True, 'skip_download': True}
+    meta_opts = {'quiet': True, 'no_warnings': True, 'skip_download': True, **yt_dlp_js_opts()}
     try:
         with yt_dlp.YoutubeDL(meta_opts) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -40,6 +40,7 @@ def main():
     ydl_opts = {
         'outtmpl': os.path.join(out_dir, outtmpl_template),
         'noplaylist': not is_playlist,
+        **yt_dlp_js_opts(),
     }
 
     if args.thumbnail:

@@ -1,5 +1,5 @@
 import pytest
-from utils import sanitize_filename, safe_join, extract_youtube_url
+from utils import sanitize_filename, safe_join, extract_youtube_url, yt_dlp_js_opts
 
 
 def test_sanitize_basic():
@@ -50,6 +50,23 @@ def test_extract_youtube_url_none_for_non_youtube():
     assert extract_youtube_url("just some copied text") is None
     assert extract_youtube_url("") is None
     assert extract_youtube_url(None) is None
+
+
+def test_yt_dlp_js_opts_node(monkeypatch):
+    monkeypatch.setattr("utils.shutil.which", lambda x: "/usr/bin/node" if x == "node" else None)
+    opts = yt_dlp_js_opts()
+    assert opts["js_runtimes"] == {"node": {}}
+    assert opts["remote_components"] == ["ejs:github"]
+
+
+def test_yt_dlp_js_opts_deno_preferred(monkeypatch):
+    monkeypatch.setattr("utils.shutil.which", lambda x: "/usr/bin/" + x)
+    assert yt_dlp_js_opts()["js_runtimes"] == {"deno": {}}
+
+
+def test_yt_dlp_js_opts_none_available(monkeypatch):
+    monkeypatch.setattr("utils.shutil.which", lambda x: None)
+    assert yt_dlp_js_opts() == {}
 
 
 def test_safe_join_raises_on_traversal():

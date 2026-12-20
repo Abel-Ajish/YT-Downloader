@@ -1,5 +1,6 @@
 import re
 import os
+import shutil
 
 def sanitize_filename(name: str, replacement: str = "_", max_length: int = 200) -> str:
     """Return a filesystem-safe filename derived from `name`.
@@ -63,6 +64,20 @@ def extract_youtube_url(text) -> str | None:
     if not url.startswith("http"):
         url = "https://" + url
     return url.rstrip(".,)")  # punctuation often glued on in copied text
+
+
+def yt_dlp_js_opts() -> dict:
+    """yt-dlp options enabling its JS challenge solver when available.
+
+    Current YouTube extraction needs a JS runtime (node or deno) plus the
+    ejs solver components, otherwise media streams fail with HTTP 403.
+    Returns {} when no runtime is present so older setups keep working.
+    """
+    if shutil.which("deno"):
+        return {"js_runtimes": {"deno": {}}, "remote_components": ["ejs:github"]}
+    if shutil.which("node"):
+        return {"js_runtimes": {"node": {}}, "remote_components": ["ejs:github"]}
+    return {}
 
 
 def safe_join(base_dir: str, filename: str) -> str:
