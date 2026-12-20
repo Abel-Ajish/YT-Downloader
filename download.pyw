@@ -211,9 +211,9 @@ class MegaDownloader(ctk.CTk):
         self._build_ui()
         
         # --- BINDINGS ---
-        self.bind("<Control-s>", lambda e: self.trigger_download())
+        self.bind("<Control-s>", lambda e: not getattr(self, '_download_in_progress', False) and self.trigger_download())
         self.bind("<Control-o>", lambda e: self.choose_folder())
-        self.bind("<Escape>", lambda e: self._set_step(1))
+        self.bind("<Escape>", lambda e: not getattr(self, '_download_in_progress', False) and self._set_step(1))
         
         # --- INITIAL CHECKS ---
         self.after(100, self._initial_checks)
@@ -465,6 +465,8 @@ class MegaDownloader(ctk.CTk):
 
     def _set_step(self, step):
         """Step wizard: 1 = link, 2 = options, 3 = downloading."""
+        if getattr(self, "_download_in_progress", False) and step != 3:
+            return
         self._current_step = step
         for _i, _pill in enumerate(self._step_pills, start=1):
             if _i == step:
@@ -535,12 +537,11 @@ class MegaDownloader(ctk.CTk):
 
     def cancel_download(self):
         self._cancel_event.set()
-        self._download_in_progress = False
         self.status_label.configure(text="Cancelling\u2026", text_color="#e8590c")
 
     def _poll_clipboard(self):
         """Auto-detect a copied YouTube link and fill the URL field."""
-        if self._ui_closed:
+        if self._ui_closed or getattr(self, "_download_in_progress", False) or self._current_step != 1:
             return
         self.after(2500, self._poll_clipboard)
         try:
@@ -868,17 +869,13 @@ class MegaDownloader(ctk.CTk):
         url = self.url_entry.get().strip()
         if not url:
             self.after(0, lambda: self.status_label.configure(text="URL Entry box is empty!", text_color="#c92a2a"))
-            self._show_download_widgets()  # still show cancel for empty-state cleanup
             return
         if not is_valid_youtube_url(url):
             self.after(0, lambda: self.status_label.configure(text="Paste a valid YouTube link first (watch / shorts / playlist).", text_color="#c92a2a"))
             self.url_entry.focus_set()
-            # Clean up widgets shown by earlier _show_download_widgets call
-            self._hide_download_widgets()
             return
         if not self.check_disk_space(self.save_dir, 500*1024*1024):  # 500MB minimum
             self.after(0, lambda: self.status_label.configure(text="Not enough disk space. Free at least 500 MB.", text_color="#c92a2a"))
-            self._hide_download_widgets()
             return
         # --- All preflight passed: clear event, show widgets, dispatch worker ---
         self._download_in_progress = True

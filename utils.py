@@ -45,7 +45,7 @@ def sanitize_filename(name: str, replacement: str = "_", max_length: int = 200) 
     return name
 
 _YOUTUBE_URL_RE = re.compile(
-    r"(?:(?:https?://)?(?:www|m)?\.)?(?:youtube\.com/(?:watch[^\s]*|shorts/|live/|embed/|playlist[^\s]*|v)[^\s]*|youtu\.be/[^\s]*)",
+    r"\b(?:https?://)?(?:(?:www|m)\.)?(?:youtube\.com/(?:watch[^\s]*|shorts/|live/|embed/|playlist[^\s]*|v)[^\s]*|youtu\.be/[^\s]*)",
     re.IGNORECASE,
 )
 

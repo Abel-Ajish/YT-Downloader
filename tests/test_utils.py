@@ -48,6 +48,8 @@ def test_extract_youtube_url_schemeless():
 def test_extract_youtube_url_none_for_non_youtube():
     assert extract_youtube_url("https://vimeo.com/12345") is None
     assert extract_youtube_url("just some copied text") is None
+    assert extract_youtube_url("https://notyoutube.com/watch?v=abc123") is None
+    assert extract_youtube_url("https://youtube.com.attacker.com/watch?v=abc123") is None
     assert extract_youtube_url("") is None
     assert extract_youtube_url(None) is None
 
