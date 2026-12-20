@@ -153,7 +153,7 @@ metrics = MetricsCollector()
 
 # Constants
 GITHUB_REPO = "Abel-Ajish/YT-Downloader"
-VERSION = "v1.1.0"
+VERSION = "v1.2.0"
 
 class MegaDownloader(ctk.CTk):
     def __init__(self):
