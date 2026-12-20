@@ -1,6 +1,8 @@
 import json
 import os
 import logging
+import tempfile
+import threading
 from pathlib import Path
 
 logger = logging.getLogger("yt_downloader")
@@ -8,6 +10,7 @@ logger = logging.getLogger("yt_downloader")
 
 class SettingsManager:
     def __init__(self):
+        self._save_lock = threading.Lock()
         self.settings_dir = Path.home() / ".yt_downloader"
         self.settings_dir.mkdir(parents=True, exist_ok=True)
         self.settings_file = self.settings_dir / "settings.json"
@@ -43,38 +46,32 @@ class SettingsManager:
         return self.defaults
 
     def save_settings(self, settings):
-        new_settings = {**self.settings, **settings}
-        temp_file = None
-
-        try:
-            # Create temp file in same directory for atomic move
-            temp_file = self.settings_file.with_suffix('.tmp')
-            # Write to a temp file first, then atomically replace
-            with open(temp_file, 'w', encoding='utf-8') as f:
-                json.dump(new_settings, f, indent=4, ensure_ascii=False)
-                f.flush()
-                os.fsync(f.fileno())
-            # Atomic replace
-            os.replace(str(temp_file), str(self.settings_file))
-            # Only update in-memory after successful persist
-            self.settings = new_settings
-        except Exception as exc:
-            logger.error(f"Failed to save settings atomically: {exc}")
-            # Attempt a best-effort direct write as fallback
+        # Serialize the whole read-merge-write-replace so concurrent saves
+        # cannot write from stale snapshots or clobber newer updates.
+        with self._save_lock:
+            new_settings = {**self.settings, **settings}
+            temp_path = None
             try:
-                with open(self.settings_file, 'w', encoding='utf-8') as f:
+                fd, temp_path = tempfile.mkstemp(
+                    dir=str(self.settings_dir), prefix=".settings-", suffix=".tmp"
+                )
+                with os.fdopen(fd, 'w', encoding='utf-8') as f:
                     json.dump(new_settings, f, indent=4, ensure_ascii=False)
+                    f.flush()
+                    os.fsync(f.fileno())
+                # Only replace the live file once the temp write succeeded;
+                # never fall back to truncating the existing settings file.
+                os.replace(temp_path, str(self.settings_file))
+                temp_path = None
+                # Only update in-memory after successful persist
                 self.settings = new_settings
-            except Exception as exc2:
-                logger.critical(f"Failed to write settings fallback: {exc2}")
-                raise  # Re-raise so caller knows it failed
-        finally:
-            # Clean up temp file if it still exists
-            if temp_file and temp_file.exists():
-                try:
-                    os.unlink(str(temp_file))
-                except OSError:
-                    pass  # Best effort cleanup
+            except Exception as exc:
+                logger.error(f"Failed to save settings: {exc}")
+                if temp_path:
+                    try:
+                        os.unlink(temp_path)
+                    except OSError:
+                        pass
 
     def get(self, key, default=None):
         return self.settings.get(key, default if default is not None else self.defaults.get(key))

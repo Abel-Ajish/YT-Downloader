@@ -41,7 +41,11 @@ def relaunch_elevated(argv: list[str]) -> None:
     Raises RuntimeError if ShellExecuteW returns <= 32 (failure)."""
     ctypes.windll.shell32.ShellExecuteW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_int]
     ctypes.windll.shell32.ShellExecuteW.restype = ctypes.c_ssize_t
-    params = subprocess.list2cmdline(argv[1:])
+    # argv[0] is this script itself; the elevated interpreter needs its
+    # absolute path before the real arguments (e.g. '--new'), otherwise
+    # Python rejects the first argument as an unknown option.
+    script_path = str(Path(__file__).resolve())
+    params = subprocess.list2cmdline([script_path, *argv[1:]])
     ret = ctypes.windll.shell32.ShellExecuteW(None, 'runas', sys.executable, params, None, 1)
     if ret <= 32:
         raise RuntimeError(f"ShellExecuteW failed with code {ret}")
@@ -58,7 +62,11 @@ def replace_file_atomic(new_path: Path, target_path: Path, max_wait: int = 60) -
     target_path = target_path.resolve()
 
     deadline = time.time() + max_wait
-    backup_path = target_path.with_suffix(target_path.suffix + '.old')
+    # Per-invocation backup name so concurrent updaters cannot share/delete
+    # one another's rollback file.
+    backup_path = target_path.with_name(
+        f"{target_path.name}.{os.getpid()}.{time.time_ns()}.old"
+    )
 
     while True:
         try:
@@ -95,60 +103,59 @@ def replace_file_atomic(new_path: Path, target_path: Path, max_wait: int = 60) -
         except FileNotFoundError:
             # If new_path disappeared, fail fast
             raise
-        # Any other unexpected exception propagates naturally
+        except Exception:
+            # For other errors, re-raise
+            raise
 
 
-def wait_for_pid_exit(pid: int, timeout: int = 60) -> bool:
+def wait_for_pid_exit(pid: int, timeout: int = 60) -> None:
     """Wait for a process id to exit, with a timeout.
 
-    Returns True if the process exited within the timeout, False otherwise.
+    This is a polite wait; if psutil isn't available we poll using os.kill on POSIX and
+    a Windows-specific approach for Windows.
     """
-    if pid <= 0:
-        return True
-
     deadline = time.time() + timeout
+    if pid <= 0:
+        return
 
     if os.name == 'nt':
-        # On Windows, use WaitForSingleObject for efficient waiting
-        try:
-            import ctypes
-            kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
-            SYNCHRONIZE = 0x00100000
-            PROCESS_QUERY_INFORMATION = 0x0400
-
-            handle = kernel32.OpenProcess(SYNCHRONIZE | PROCESS_QUERY_INFORMATION, False, ctypes.c_ulong(pid))
-            if handle:
-                # Wait for process termination with timeout
-                result = kernel32.WaitForSingleObject(
-                    handle,
-                    int((deadline - time.time()) * 1000)  # Convert to milliseconds, clamp to max
-                )
-                kernel32.CloseHandle(handle)
-                return result == 0  # WAIT_OBJECT_0 means process terminated
-        except Exception:
-            # Fall back to polling method below
-            pass
-
-    # Fallback polling method with exponential backoff
-    delay = 0.1  # Start with 100ms
-    max_delay = 2.0  # Cap at 2 seconds
-
+        # On Windows, NEVER use os.kill(pid, 0): signal 0 terminates the
+        # process there. Poll non-destructively via OpenProcess +
+        # GetExitCodeProcess (STILL_ACTIVE == 259) instead.
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        ctypes.windll.kernel32.OpenProcess.restype = ctypes.c_void_p
+        ctypes.windll.kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_bool, ctypes.c_uint32]
+        ctypes.windll.kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        while time.time() < deadline:
+            handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                # ERROR_INVALID_PARAMETER (87): no such process -> exited.
+                if ctypes.get_last_error() == 87:
+                    return
+                # Access denied etc.: process likely exists but is not
+                # queryable; wait and retry rather than killing it.
+                time.sleep(1)
+                continue
+            exit_code = ctypes.c_uint32(0)
+            ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+            ctypes.windll.kernel32.CloseHandle(handle)
+            if not ok or exit_code.value != STILL_ACTIVE:
+                return
+            time.sleep(1)
+        raise TimeoutError(f"Timed out waiting for PID {pid} to exit")
+    # POSIX: signal 0 checks existence without harming the process.
     while time.time() < deadline:
         try:
-            # signal 0 checks for existence on POSIX; on Windows it will raise OSError if process doesn't exist
             os.kill(pid, 0)
-            # Process still exists, wait a bit
-            time.sleep(min(delay, max_delay))
-            delay = min(delay * 1.5, max_delay)  # Exponential backoff
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass  # exists, owned by someone else
         except OSError:
-            # Process no longer exists
-            return True
-        except Exception:
-            # Other error, assume process is gone to avoid hanging
-            return True
-
-    # Timeout exceeded
-    return False
+            return
+        time.sleep(1)
+    raise TimeoutError(f"Timed out waiting for PID {pid} to exit")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -177,8 +184,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # Optionally wait for provided PID to exit
     if args.wait_pid:
-        if not wait_for_pid_exit(args.wait_pid, timeout=args.timeout):
-            print(f"Timeout waiting for process {args.wait_pid} to exit after {args.timeout} seconds", file=sys.stderr)
+        try:
+            wait_for_pid_exit(args.wait_pid, timeout=args.timeout)
+        except Exception as e:
+            print(f"Timeout waiting for process {args.wait_pid} to exit: {e}", file=sys.stderr)
 
     # Try to replace the file atomically
     try:

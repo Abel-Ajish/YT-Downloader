@@ -34,7 +34,9 @@ def main():
 
     # Build download options
     is_playlist = bool(info.get('entries'))
-    outtmpl_template = safe_title + '.%(playlist_index)s-%(id)s.%(ext)s' if is_playlist else safe_title + '.%(ext)s'
+    # Escape literal '%' so yt-dlp does not parse e.g. '%(id)s' in a title as a field.
+    tmpl_title = safe_title.replace('%', '%%')
+    outtmpl_template = tmpl_title + '.%(playlist_index)s-%(id)s.%(ext)s' if is_playlist else tmpl_title + '.%(ext)s'
     ydl_opts = {
         'outtmpl': os.path.join(out_dir, outtmpl_template),
         'noplaylist': not is_playlist,
@@ -45,19 +47,18 @@ def main():
     elif args.audio:
         ydl_opts.update({'format': 'bestaudio/best', 'postprocessors': [{'key':'FFmpegExtractAudio','preferredcodec':'mp3','preferredquality':'192'}]})
 
-    # Capture pre-existing files matching safe_title to avoid false positives
-    initial_matches = {f for f in os.listdir(out_dir) if f == safe_title}
     attempt = 1
     while attempt <= args.retries:
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 ydl.download([url])
-            # basic verification: check for new non-empty files matching safe_title
+            # Basic verification: a non-empty matching file counts even if a
+            # previous run already completed it (yt-dlp keeps completed files).
             found = False
             for f in os.listdir(out_dir):
-                if f.startswith(safe_title) and f not in initial_matches:
+                if f.startswith(safe_title):
                     path = os.path.join(out_dir, f)
-                    if os.path.getsize(path) > 0:
+                    if os.path.isfile(path) and os.path.getsize(path) > 0:
                         print(f"Downloaded: {path}")
                         found = True
                         break

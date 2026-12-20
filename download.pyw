@@ -149,7 +149,7 @@ metrics = MetricsCollector()
 
 # Constants
 GITHUB_REPO = "Abel-Ajish/YT-Downloader"
-VERSION = "v1.1.0"
+VERSION = "v1.0.5"
 
 class MegaDownloader(ctk.CTk):
     def __init__(self):
@@ -190,6 +190,8 @@ class MegaDownloader(ctk.CTk):
         self.start_time = 0
         self.current_metadata_url = ""
         self.thumbnail_image = None
+        self._pending_ui_events = set()
+        self._ui_closed = False
 
         # --- UI LAYOUT ---
         self._build_ui()
@@ -355,7 +357,7 @@ class MegaDownloader(ctk.CTk):
         # Update channel selector (stable | beta)
         self.update_channel_label = ctk.CTkLabel(self.adv_left, text="Update Channel:", font=("Arial", 9, "bold"))
         self.update_channel_label.pack(anchor="w", pady=(8, 0))
-        self.update_channel_menu = ctk.CTkOptionMenu(self.adv_left, values=["stable", "beta"], height=22)
+        self.update_channel_menu = ctk.CTkOptionMenu(self.adv_left, values=["stable", "beta"], height=22, command=lambda v: self.settings_mgr.save_settings({"update_channel": v}))
         self.update_channel_menu.set(self.settings_mgr.get("update_channel", "stable"))
         self.update_channel_menu.pack(fill="x", pady=(0, 6))
 
@@ -669,18 +671,37 @@ class MegaDownloader(ctk.CTk):
 
             self.after(0, _update_finished)
 
-    def trigger_download(self):
-        # Dispatched to a separate runtime thread to block interface hanging
-        threading.Thread(target=self.run_download, daemon=True).start()
+    def _capture_download_request(self):
+        """Snapshot per-request UI values (main thread) once, so retries
+        replay the original request instead of rereading mutable widgets."""
+        return {
+            "url": self.url_entry.get().strip(),
+            "media_type": self.type_menu.get(),
+            "quality": self.quality_menu.get(),
+            "codec": self.codec_menu.get(),
+            "get_playlist": self.playlist_switch.get(),
+            "get_subs": self.sub_switch.get(),
+            "no_ffmpeg": self.compat_switch.get(),
+            "save_dir": self.save_dir,
+            "post_action": self.post_action_menu.get(),
+        }
 
-    def run_download(self, retry_with_fallback=False, attempt=1):
-        url = self.url_entry.get().strip()
+    def trigger_download(self):
+        # Capture on main thread, then dispatch to a runtime thread.
+        request = self._capture_download_request()
+        threading.Thread(target=self.run_download, kwargs={'request': request}, daemon=True).start()
+
+    def run_download(self, retry_with_fallback=False, attempt=1, request=None):
+        if request is None:
+            request = self._capture_download_request()
+        url = request["url"]
+        save_dir = request["save_dir"]
         if not url:
             self.after(0, lambda: self.status_label.configure(text="Operation Cancelled: URL Entry box is empty!", text_color="#c92a2a"))
             return
 
         # Check disk space before starting download
-        if not self.check_disk_space(self.save_dir, 500*1024*1024):  # 500MB minimum
+        if not self.check_disk_space(save_dir, 500*1024*1024):  # 500MB minimum
             self.after(0, lambda: self.status_label.configure(text="Insufficient disk space. Please free up space and try again.", text_color="#c92a2a"))
             self.after(0, lambda: messagebox.showwarning("Insufficient Disk Space",
                 "Please ensure you have at least 500MB of free space available for downloads."))
@@ -699,14 +720,14 @@ class MegaDownloader(ctk.CTk):
             self.after(0, lambda: self.progress_bar.set(0.0))
             self.start_time = time.time()
 
-        media_type = self.type_menu.get()
-        quality = self.quality_menu.get()
-        no_ffmpeg = self.compat_switch.get() or retry_with_fallback # Auto-enable fallback
-        get_playlist = self.playlist_switch.get()
-        get_subs = self.sub_switch.get() and not retry_with_fallback # Disable subs on fallback to reduce complexity
+        media_type = request["media_type"]
+        quality = request["quality"]
+        no_ffmpeg = request["no_ffmpeg"] or retry_with_fallback # Auto-enable fallback
+        get_playlist = request["get_playlist"]
+        get_subs = request["get_subs"] and not retry_with_fallback # Disable subs on fallback to reduce complexity
 
         ydl_opts = {
-            'outtmpl': os.path.join(self.save_dir, '%(title)s.%(ext)s'),
+            'outtmpl': os.path.join(save_dir, '%(title)s.%(ext)s'),
             'progress_hooks': [self.yt_dlp_hook],
             'noplaylist': not get_playlist,
             'logger': logger,
@@ -729,7 +750,7 @@ class MegaDownloader(ctk.CTk):
             ydl_opts.update({
                 'skip_download': True,
                 'writethumbnail': True,
-                'outtmpl': os.path.join(self.save_dir, '%(title)s.%(ext)s'),
+                'outtmpl': os.path.join(save_dir, '%(title)s.%(ext)s'),
             })
             if not no_ffmpeg:
                 ydl_opts['postprocessors'] = [{
@@ -760,7 +781,7 @@ class MegaDownloader(ctk.CTk):
                     }],
                 })
             else:
-                codec_choice = self.codec_menu.get()
+                codec_choice = request["codec"]
                 if "H.264" in codec_choice:
                     vcodec = "h264"
                 elif "H.265" in codec_choice:
@@ -789,7 +810,7 @@ class MegaDownloader(ctk.CTk):
                 if 'entries' in info:
                     self.after(0, lambda: self.status_label.configure(text="Playlist Download Successful!", text_color="#2b8a3e"))
                     self.save_to_history(info.get('title', f"Playlist: {url[:20]}..."))
-                    self.perform_post_action(self.save_dir)
+                    self.perform_post_action(save_dir, action=request["post_action"])
                 else:
                     original_title = info.get('title', 'Unknown')
 
@@ -814,18 +835,18 @@ class MegaDownloader(ctk.CTk):
                             import time
                             now = time.time()
                             possible_files = []
-                            for f in os.listdir(self.save_dir):
+                            for f in os.listdir(save_dir):
                                 if f.startswith(os.path.basename(base_name)):
                                     try:
-                                        fp = os.path.join(self.save_dir, f)
+                                        fp = os.path.join(save_dir, f)
                                         if os.path.getmtime(fp) > now - 5:  # modified within last 5 seconds
                                             possible_files.append(f)
                                     except OSError:
                                         pass
                             if possible_files:
                                 # Sort by modification time, newest first
-                                possible_files.sort(key=lambda f: os.path.getmtime(os.path.join(self.save_dir, f)), reverse=True)
-                                file_path = os.path.join(self.save_dir, possible_files[0])
+                                possible_files.sort(key=lambda f: os.path.getmtime(os.path.join(save_dir, f)), reverse=True)
+                                file_path = os.path.join(save_dir, possible_files[0])
 
                     elif "Audio" in media_type:
                         if not no_ffmpeg:
@@ -834,16 +855,16 @@ class MegaDownloader(ctk.CTk):
                             # Without ffmpeg, the extension is whatever was downloaded
                             if not os.path.exists(file_path):
                                 base_name = os.path.splitext(file_path)[0]
-                                possible_files = [f for f in os.listdir(self.save_dir) if f.startswith(os.path.basename(base_name))]
+                                possible_files = [f for f in os.listdir(save_dir) if f.startswith(os.path.basename(base_name))]
                                 if possible_files:
-                                    file_path = os.path.join(self.save_dir, possible_files[0])
+                                    file_path = os.path.join(save_dir, possible_files[0])
                     
                     if not os.path.exists(file_path):
                         # Final fuzzy fallback
                         base_path = os.path.splitext(file_path)[0]
-                        possible_files = [f for f in os.listdir(self.save_dir) if f.startswith(os.path.basename(base_path))]
+                        possible_files = [f for f in os.listdir(save_dir) if f.startswith(os.path.basename(base_path))]
                         if possible_files:
-                            file_path = os.path.join(self.save_dir, possible_files[0])
+                            file_path = os.path.join(save_dir, possible_files[0])
                         else:
                             raise FileNotFoundError(f"Could not locate the downloaded file: {os.path.basename(file_path)}")
                     # Verify file integrity (basic check: non-zero size)
@@ -859,7 +880,7 @@ class MegaDownloader(ctk.CTk):
                     self.after(0, lambda: self.status_label.configure(text="Finished! Task Complete.", text_color="#2b8a3e"))
                     # Use the original (unsanitized) title in history for readability
                     self.save_to_history(original_title)
-                    self.perform_post_action(file_path)
+                    self.perform_post_action(file_path, action=request["post_action"])
                     # Record successful download attempt
                     metrics.record_download_attempt(True)
                     
@@ -881,7 +902,7 @@ class MegaDownloader(ctk.CTk):
 
             logger.error(f"Download error: {error_msg}")
             self.after(0, lambda: self.status_label.configure(text=user_msg, text_color="#c92a2a"))
-            self.after(0, lambda: messagebox.showerror("Download Error", f"YouTube-DLP encountered an error after {attempt} attempt(s):\n\n{user_msg}"))
+            self.after(0, lambda m=user_msg: messagebox.showerror("Download Error", f"YouTube-DLP encountered an error after {attempt} attempt(s):\n\n{m}"))
             # Record failed download attempt
             metrics.record_download_attempt(False)
 
@@ -891,7 +912,7 @@ class MegaDownloader(ctk.CTk):
                 # Schedule next attempt in a short delay to avoid tight loops
                 next_fallback = retry_with_fallback or (attempt + 1 > 1)
                 retry_scheduled = True
-                self.after(500, lambda: threading.Thread(target=self.run_download, kwargs={'retry_with_fallback': next_fallback, 'attempt': attempt + 1}, daemon=True).start())
+                self.after(500, lambda fb=next_fallback, att=attempt + 1, req=request: threading.Thread(target=self.run_download, kwargs={'retry_with_fallback': fb, 'attempt': att, 'request': req}, daemon=True).start())
                 return
 
         except requests.exceptions.RequestException as re:
@@ -915,7 +936,7 @@ class MegaDownloader(ctk.CTk):
 
             logger.error(f"Network error: {str(re)}")
             self.after(0, lambda: self.status_label.configure(text=user_msg, text_color="#c92a2a"))
-            self.after(0, lambda: messagebox.showerror("Network Error", f"Network error after {attempt} attempt(s):\n\n{user_msg}"))
+            self.after(0, lambda m=user_msg: messagebox.showerror("Network Error", f"Network error after {attempt} attempt(s):\n\n{m}"))
             # Record failed download attempt
             metrics.record_download_attempt(False)
 
@@ -925,7 +946,7 @@ class MegaDownloader(ctk.CTk):
                 # Schedule next attempt in a short delay to avoid tight loops
                 next_fallback = retry_with_fallback or (attempt + 1 > 1)
                 retry_scheduled = True
-                self.after(500, lambda: threading.Thread(target=self.run_download, kwargs={'retry_with_fallback': next_fallback, 'attempt': attempt + 1}, daemon=True).start())
+                self.after(500, lambda fb=next_fallback, att=attempt + 1, req=request: threading.Thread(target=self.run_download, kwargs={'retry_with_fallback': fb, 'attempt': att, 'request': req}, daemon=True).start())
                 return
 
         except OSError as ose:
@@ -941,7 +962,7 @@ class MegaDownloader(ctk.CTk):
 
             logger.error(f"File system error: {str(ose)}")
             self.after(0, lambda: self.status_label.configure(text=user_msg, text_color="#c92a2a"))
-            self.after(0, lambda: messagebox.showerror("File System Error", f"File system error after {attempt} attempt(s):\n\n{user_msg}"))
+            self.after(0, lambda m=user_msg: messagebox.showerror("File System Error", f"File system error after {attempt} attempt(s):\n\n{m}"))
             # Record failed download attempt
             metrics.record_download_attempt(False)
 
@@ -951,7 +972,7 @@ class MegaDownloader(ctk.CTk):
 
             logger.error(f"Value error: {str(ve)}")
             self.after(0, lambda: self.status_label.configure(text=user_msg, text_color="#c92a2a"))
-            self.after(0, lambda: messagebox.showwarning("Input Error", f"Input error after {attempt} attempt(s):\n\n{user_msg}"))
+            self.after(0, lambda m=user_msg: messagebox.showwarning("Input Error", f"Input error after {attempt} attempt(s):\n\n{m}"))
             # Record failed download attempt
             metrics.record_download_attempt(False)
 
@@ -961,7 +982,7 @@ class MegaDownloader(ctk.CTk):
                 # Schedule next attempt in a short delay to avoid tight loops
                 next_fallback = retry_with_fallback or (attempt + 1 > 1)
                 retry_scheduled = True
-                self.after(500, lambda: threading.Thread(target=self.run_download, kwargs={'retry_with_fallback': next_fallback, 'attempt': attempt + 1}, daemon=True).start())
+                self.after(500, lambda fb=next_fallback, att=attempt + 1, req=request: threading.Thread(target=self.run_download, kwargs={'retry_with_fallback': fb, 'attempt': att, 'request': req}, daemon=True).start())
                 return
 
         except Exception as e:
@@ -969,7 +990,7 @@ class MegaDownloader(ctk.CTk):
             logger.error(f"Unexpected error: {str(e)}")
             logger.error(traceback.format_exc())
             self.after(0, lambda: self.status_label.configure(text="Unexpected error occurred. Check logs for details.", text_color="#c92a2a"))
-            self.after(0, lambda: messagebox.showerror("Unexpected Error", f"An unexpected error occurred after {attempt} attempt(s):\n\n{str(e)}\n\nPlease check the logs for more details."))
+            self.after(0, lambda m=(f"An unexpected error occurred after {attempt} attempt(s):\n\n{str(e)}\n\nPlease check the logs for more details."): messagebox.showerror("Unexpected Error", m))
             # Record failed download attempt
             metrics.record_download_attempt(False)
 
@@ -979,7 +1000,7 @@ class MegaDownloader(ctk.CTk):
                 # Schedule next attempt in a short delay to avoid tight loops
                 next_fallback = retry_with_fallback or (attempt + 1 > 1)
                 retry_scheduled = True
-                self.after(500, lambda: threading.Thread(target=self.run_download, kwargs={'retry_with_fallback': next_fallback, 'attempt': attempt + 1}, daemon=True).start())
+                self.after(500, lambda fb=next_fallback, att=attempt + 1, req=request: threading.Thread(target=self.run_download, kwargs={'retry_with_fallback': fb, 'attempt': att, 'request': req}, daemon=True).start())
                 return
 
         # Exhausted retries: final cleanup handled in finally block
@@ -1011,8 +1032,9 @@ class MegaDownloader(ctk.CTk):
             logger.error(f"Error opening media: {e}")
             messagebox.showerror("Error", f"Could not open the {'folder' if is_folder else 'file'}.\n{str(e)}")
 
-    def perform_post_action(self, file_path):
-        action = self.post_action_menu.get()
+    def perform_post_action(self, file_path, action=None):
+        if action is None:
+            action = self.post_action_menu.get()
         if action == "Open File":
             self.open_media(file_path)
         elif action == "Open Folder":
@@ -1028,21 +1050,41 @@ class MegaDownloader(ctk.CTk):
 
     def _run_in_main_thread(self, fn, *args, **kwargs):
         """Run a blocking function (like messagebox.askyesno) on the main thread and return its result."""
+        if self._ui_closed:
+            return None  # shutting down: cancelled (falsy -> callers stop)
         ev = threading.Event()
-        result = {'value': None}
+        result = {'value': None, 'cancelled': False}
+        self._pending_ui_events.add(ev)
 
         def _call():
             try:
-                result['value'] = fn(*args, **kwargs)
+                if not self._ui_closed:
+                    result['value'] = fn(*args, **kwargs)
+                else:
+                    result['cancelled'] = True
             finally:
+                self._pending_ui_events.discard(ev)
                 ev.set()
 
         # Schedule on main thread
-        self.after(0, _call)
+        try:
+            self.after(0, _call)
+        except Exception:
+            self._pending_ui_events.discard(ev)
+            return None
         ev.wait()
-        return result['value']
+        return None if result['cancelled'] else result['value']
 
     def check_updates(self):
+        # Read channel on main thread (runs here) so a just-changed menu
+        # selection is used; persist before the background check starts.
+        try:
+            _channel = self.update_channel_menu.get()
+        except Exception:
+            _channel = self.settings_mgr.get("update_channel", "stable")
+        self.settings_mgr.save_settings({"update_channel": _channel})
+        channel_snapshot = _channel
+
         def run_check():
             try:
                 self.after(0, lambda: self.update_btn.configure(state="disabled", text="Checking..."))
@@ -1072,7 +1114,7 @@ class MegaDownloader(ctk.CTk):
                     self.after(0, lambda: messagebox.showerror("Update Error", "Could not check for updates. Please check your internet connection and try again."))
                     return
 
-                channel = self.settings_mgr.get("update_channel", "stable")
+                channel = channel_snapshot
                 chosen = None
                 if channel == "stable":
                     for r in releases:
@@ -1269,6 +1311,13 @@ class MegaDownloader(ctk.CTk):
                 except Exception as dexc:
                     logger.exception(f"Update download/install failed: {dexc}")
                     self._run_in_main_thread(messagebox.showerror, "Update Error", f"Failed to download or launch installer: {dexc}")
+                    # Close temp handle on every exit before removal
+                    # (an open handle blocks os.remove on Windows).
+                    try:
+                        if not tmp.closed:
+                            tmp.close()
+                    except Exception:
+                        pass
                     try:
                         if os.path.exists(tmp_path):
                             os.remove(tmp_path)
@@ -1328,6 +1377,10 @@ class MegaDownloader(ctk.CTk):
         messagebox.showinfo("Application Metrics", msg)
 
     def on_closing(self):
+        self._ui_closed = True
+        for _ev in list(self._pending_ui_events):
+            _ev.set()
+        self._pending_ui_events.clear()
         self.save_current_settings()
         self.destroy()
 
