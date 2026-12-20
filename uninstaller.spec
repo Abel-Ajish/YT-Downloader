@@ -1,11 +1,25 @@
 # -*- mode: python ; coding: utf-8 -*-
+import os
+import sys
+
+project_root = os.path.dirname(os.path.abspath(SPEC))
+tcltk_data = [
+    (os.path.join(project_root, 'build-assets', '_tcl_data'), '_tcl_data'),
+    (os.path.join(project_root, 'build-assets', '_tk_data'), '_tk_data'),
+]
+base_prefix = sys.base_prefix
+tcl_binaries = [
+    (os.path.join(base_prefix, 'DLLs', 'tcl90.dll'), '.'),
+    (os.path.join(base_prefix, 'DLLs', 'tcl9tk90.dll'), '.'),
+    (os.path.join(base_prefix, 'DLLs', '_tkinter.pyd'), '.'),
+]
 
 
 a = Analysis(
     ['uninstaller.py'],
     pathex=[],
-    binaries=[],
-    datas=[],
+    binaries=tcl_binaries,
+    datas=tcltk_data,
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
