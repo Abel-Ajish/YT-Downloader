@@ -621,10 +621,16 @@ class MegaDownloader(ctk.CTk):
                 
         except yt_dlp.utils.DownloadError as de:
             logger.error(f"Metadata extraction error: {de}")
-            self.after(0, lambda: self.preview_frame.pack_forget())
+            try:
+                self.after(0, lambda: self.preview_frame.pack_forget())
+            except Exception:
+                pass  # window may already be destroyed during shutdown
         except Exception as e:
             logger.error(f"General metadata error: {e}")
-            self.after(0, lambda: self.preview_frame.pack_forget())
+            try:
+                self.after(0, lambda: self.preview_frame.pack_forget())
+            except Exception:
+                pass  # window may already be destroyed during shutdown
 
     def update_preview(self, title, duration, pil_image):
         self.video_title_lbl.configure(text=title)
@@ -653,7 +659,15 @@ class MegaDownloader(ctk.CTk):
         label = ctk.CTkLabel(history_window, text="Recent Downloads", font=("Arial", 16, "bold"))
         label.pack(pady=10)
 
-        scroll_frame = ctk.CTkScrollableFrame(history_window, width=450, height=300)
+        # Explicit colors: the theme's CTkScrollbar fg_color is "transparent",
+        # which Tk's canvas rejects ('unknown color name "transparent"') when
+        # CTkScrollableFrame builds its internal scrollbar.
+        scroll_frame = ctk.CTkScrollableFrame(
+            history_window, width=450, height=300,
+            fg_color=("gray95", "gray17"),
+            scrollbar_fg_color=("gray95", "gray17"),
+            scrollbar_button_color=("gray60", "gray41"),
+            scrollbar_button_hover_color=("gray45", "gray53"))
         scroll_frame.pack(padx=20, pady=10, fill="both", expand=True)
 
         if not history:
@@ -977,7 +991,8 @@ class MegaDownloader(ctk.CTk):
                                 break
                         if not found:
                             # Try fuzzy search in the directory - only recent files (last 5 seconds) to avoid collision
-                            import time
+                            # NOTE: do not `import time` here - a local import makes
+                            # `time` local to run_download and breaks time.time() above.
                             now = time.time()
                             possible_files = []
                             for f in os.listdir(save_dir):
