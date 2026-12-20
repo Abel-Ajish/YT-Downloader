@@ -62,7 +62,10 @@ def extract_youtube_url(text) -> str | None:
     if not match:
         return None
     url = match.group(0)
-    if not url.startswith("http"):
+    scheme, separator, rest = url.partition("://")
+    if separator:
+        url = scheme.lower() + "://" + rest
+    else:
         url = "https://" + url
     # Validate the hostname is an allowed YouTube domain (prevents matches
     # inside lookalike hosts such as notyoutu.be or notyoutube.com).

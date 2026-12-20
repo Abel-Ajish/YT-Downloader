@@ -45,6 +45,11 @@ def test_extract_youtube_url_schemeless():
         "https://www.youtube.com/watch?v=abc123"
 
 
+def test_extract_youtube_url_uppercase_scheme_and_m_host():
+    assert extract_youtube_url("HTTPS://m.youtube.com/watch?v=abc123") == \
+        "https://m.youtube.com/watch?v=abc123"
+
+
 def test_extract_youtube_url_none_for_non_youtube():
     assert extract_youtube_url("https://vimeo.com/12345") is None
     assert extract_youtube_url("just some copied text") is None

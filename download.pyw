@@ -495,6 +495,26 @@ class MegaDownloader(ctk.CTk):
             return True
         return False
 
+    def _finish_download_terminal_state(self):
+        """Restore controls and clear the busy flag after no worker remains."""
+        self.after(0, lambda: self.speed_lbl.configure(text="Speed: --"))
+        self.after(0, lambda: self.eta_lbl.configure(text="Time Left: --"))
+        self.after(0, lambda: self.download_btn.configure(state="normal"))
+        self.after(0, lambda: self.cancel_btn.pack_forget())
+        self._download_in_progress = False
+        self.save_current_settings()
+
+    def _dispatch_retry(self, retry_with_fallback, attempt, request):
+        """Dispatch a queued retry only if cancellation is not active."""
+        if self._cancel_event.is_set():
+            self._finish_download_terminal_state()
+            return
+        threading.Thread(
+            target=self.run_download,
+            kwargs={'retry_with_fallback': retry_with_fallback, 'attempt': attempt, 'request': request},
+            daemon=True,
+        ).start()
+
     def _poll_clipboard(self):
         """Auto-detect a copied YouTube link and fill the URL field."""
         if self._ui_closed or getattr(self, "_download_in_progress", False) or self._current_step != 1:
@@ -844,10 +864,15 @@ class MegaDownloader(ctk.CTk):
     def run_download(self, retry_with_fallback=False, attempt=1, request=None):
         if request is None:
             request = self._capture_download_request()
+        if self._cancel_event.is_set():
+            self._finish_download_terminal_state()
+            return
         url = request["url"]
         save_dir = request["save_dir"]
+        retry_scheduled = False
         if not url:
             self.after(0, lambda: self.status_label.configure(text="Operation Cancelled: URL Entry box is empty!", text_color="#c92a2a"))
+            self._finish_download_terminal_state()
             return
 
         # Check disk space before starting download
@@ -855,10 +880,10 @@ class MegaDownloader(ctk.CTk):
             self.after(0, lambda: self.status_label.configure(text="Insufficient disk space. Please free up space and try again.", text_color="#c92a2a"))
             self.after(0, lambda: messagebox.showwarning("Insufficient Disk Space",
                 "Please ensure you have at least 500MB of free space available for downloads."))
+            self._finish_download_terminal_state()
             return
 
         self.after(0, lambda: self.download_btn.configure(state="disabled"))
-        retry_scheduled = False
         
         retry_limit = self.settings_mgr.get('download_retry_count', 2)
         if retry_with_fallback:
@@ -1077,7 +1102,7 @@ class MegaDownloader(ctk.CTk):
                 # Schedule next attempt in a short delay to avoid tight loops
                 next_fallback = retry_with_fallback or (attempt + 1 > 1)
                 retry_scheduled = True
-                self.after(500, lambda fb=next_fallback, att=attempt + 1, req=request: threading.Thread(target=self.run_download, kwargs={'retry_with_fallback': fb, 'attempt': att, 'request': req}, daemon=True).start())
+                self.after(500, lambda fb=next_fallback, att=attempt + 1, req=request: self._dispatch_retry(fb, att, req))
                 return
 
         except requests.exceptions.RequestException as re:
@@ -1115,7 +1140,7 @@ class MegaDownloader(ctk.CTk):
                 # Schedule next attempt in a short delay to avoid tight loops
                 next_fallback = retry_with_fallback or (attempt + 1 > 1)
                 retry_scheduled = True
-                self.after(500, lambda fb=next_fallback, att=attempt + 1, req=request: threading.Thread(target=self.run_download, kwargs={'retry_with_fallback': fb, 'attempt': att, 'request': req}, daemon=True).start())
+                self.after(500, lambda fb=next_fallback, att=attempt + 1, req=request: self._dispatch_retry(fb, att, req))
                 return
 
         except OSError as ose:
@@ -1157,7 +1182,7 @@ class MegaDownloader(ctk.CTk):
                 # Schedule next attempt in a short delay to avoid tight loops
                 next_fallback = retry_with_fallback or (attempt + 1 > 1)
                 retry_scheduled = True
-                self.after(500, lambda fb=next_fallback, att=attempt + 1, req=request: threading.Thread(target=self.run_download, kwargs={'retry_with_fallback': fb, 'attempt': att, 'request': req}, daemon=True).start())
+                self.after(500, lambda fb=next_fallback, att=attempt + 1, req=request: self._dispatch_retry(fb, att, req))
                 return
 
         except Exception as e:
@@ -1179,18 +1204,13 @@ class MegaDownloader(ctk.CTk):
                 # Schedule next attempt in a short delay to avoid tight loops
                 next_fallback = retry_with_fallback or (attempt + 1 > 1)
                 retry_scheduled = True
-                self.after(500, lambda fb=next_fallback, att=attempt + 1, req=request: threading.Thread(target=self.run_download, kwargs={'retry_with_fallback': fb, 'attempt': att, 'request': req}, daemon=True).start())
+                self.after(500, lambda fb=next_fallback, att=attempt + 1, req=request: self._dispatch_retry(fb, att, req))
                 return
 
         # Exhausted retries: final cleanup handled in finally block
         finally:
             if not retry_scheduled:
-                self.after(0, lambda: self.speed_lbl.configure(text="Speed: --"))
-                self.after(0, lambda: self.eta_lbl.configure(text="Time Left: --"))
-                self.after(0, lambda: self.download_btn.configure(state="normal"))
-                self.after(0, lambda: self.cancel_btn.pack_forget())
-                self._download_in_progress = False
-                self.save_current_settings()
+                self._finish_download_terminal_state()
 
     def open_media(self, path, is_folder=False):
         try:
