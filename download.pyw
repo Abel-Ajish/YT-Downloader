@@ -478,11 +478,6 @@ class MegaDownloader(ctk.CTk):
         self.progress_bar.pack(pady=5, padx=40, fill="x", after=self.stats_frame)
         self.cancel_btn.pack(pady=2, padx=40, fill="x", after=self.progress_bar)
 
-    def _hide_download_widgets(self):
-        """Hide progress/stats/cancel widgets (called on preflight failure)."""
-        self.stats_frame.pack_forget()
-        self.progress_bar.pack_forget()
-        self.cancel_btn.pack_forget()
 
     def cancel_download(self):
         self._cancel_event.set()
@@ -517,9 +512,11 @@ class MegaDownloader(ctk.CTk):
 
     def _poll_clipboard(self):
         """Auto-detect a copied YouTube link and fill the URL field."""
-        if self._ui_closed or getattr(self, "_download_in_progress", False) or self._current_step != 1:
+        if self._ui_closed:
             return
         self.after(2500, self._poll_clipboard)
+        if getattr(self, "_download_in_progress", False) or self._current_step != 1:
+            return
         try:
             if self.clipboard_switch.get() != 1:
                 return
