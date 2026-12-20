@@ -104,9 +104,14 @@ def is_valid_youtube_url(url: str) -> bool:
             parsed.fragment
         )).lower()
 
-        # Check if it's a YouTube URL
-        return normalized_url.startswith(('http://www.youtube.com/', 'https://www.youtube.com/',
-                                          'http://youtu.be/', 'https://youtu.be/'))
+        # Check if it's a YouTube URL (accept all host variants: www, m, non-www, youtu.be)
+        valid_hosts = (
+            'http://youtube.com/', 'https://youtube.com/',
+            'http://www.youtube.com/', 'https://www.youtube.com/',
+            'http://m.youtube.com/', 'https://m.youtube.com/',
+            'http://youtu.be/', 'https://youtu.be/',
+        )
+        return normalized_url.startswith(valid_hosts)
     except Exception:
         return False
 
@@ -199,6 +204,7 @@ class MegaDownloader(ctk.CTk):
         self._cancel_event = threading.Event()
         self._last_clipboard_url = ""
         self._current_step = 1
+        self._download_in_progress = False
         self._adv_expanded = False
 
         # --- UI LAYOUT ---
@@ -521,8 +527,15 @@ class MegaDownloader(ctk.CTk):
         self.progress_bar.pack(pady=5, padx=40, fill="x", after=self.stats_frame)
         self.cancel_btn.pack(pady=2, padx=40, fill="x", after=self.progress_bar)
 
+    def _hide_download_widgets(self):
+        """Hide progress/stats/cancel widgets (called on preflight failure)."""
+        self.stats_frame.pack_forget()
+        self.progress_bar.pack_forget()
+        self.cancel_btn.pack_forget()
+
     def cancel_download(self):
         self._cancel_event.set()
+        self._download_in_progress = False
         self.status_label.configure(text="Cancelling\u2026", text_color="#e8590c")
 
     def _poll_clipboard(self):
@@ -699,12 +712,12 @@ class MegaDownloader(ctk.CTk):
             self.settings_mgr.save_settings({"download_history": []})
             messagebox.showinfo("Success", "Download history has been cleared.")
 
-    def save_to_history(self, title):
+    def save_to_history(self, title, url=None):
         history = self.settings_mgr.get("download_history", [])
         history.append({
             "title": title,
             "date": time.strftime("%Y-%m-%d %H:%M"),
-            "url": self.url_entry.get()
+            "url": url if url else self.url_entry.get()
         })
         # Keep only last 50 items
         if len(history) > 50:
@@ -845,6 +858,30 @@ class MegaDownloader(ctk.CTk):
         if self._current_step == 1:
             self._go_to_step2()
             return
+        # --- Active-job guard: reject new start before clearing previous job ---
+        if not self._cancel_event.is_set() and self._download_in_progress:
+            self.status_label.configure(
+                text="A download is already in progress. Wait for it to complete or cancel it first.",
+                text_color="#c92a2a")
+            return
+        # --- Preflight checks (URL validity + disk space) before showing UI ---
+        url = self.url_entry.get().strip()
+        if not url:
+            self.after(0, lambda: self.status_label.configure(text="URL Entry box is empty!", text_color="#c92a2a"))
+            self._show_download_widgets()  # still show cancel for empty-state cleanup
+            return
+        if not is_valid_youtube_url(url):
+            self.after(0, lambda: self.status_label.configure(text="Paste a valid YouTube link first (watch / shorts / playlist).", text_color="#c92a2a"))
+            self.url_entry.focus_set()
+            # Clean up widgets shown by earlier _show_download_widgets call
+            self._hide_download_widgets()
+            return
+        if not self.check_disk_space(self.save_dir, 500*1024*1024):  # 500MB minimum
+            self.after(0, lambda: self.status_label.configure(text="Not enough disk space. Free at least 500 MB.", text_color="#c92a2a"))
+            self._hide_download_widgets()
+            return
+        # --- All preflight passed: clear event, show widgets, dispatch worker ---
+        self._download_in_progress = True
         self._cancel_event.clear()
         self._show_download_widgets()
         # Capture on main thread, then dispatch to a runtime thread.
@@ -970,7 +1007,7 @@ class MegaDownloader(ctk.CTk):
 
                 if 'entries' in info:
                     self.after(0, lambda: self.status_label.configure(text="Playlist Download Successful!", text_color="#2b8a3e"))
-                    self.save_to_history(info.get('title', f"Playlist: {url[:20]}..."))
+                    self.save_to_history(info.get('title', f"Playlist: {url[:20]}..."), url=url)
                     self.perform_post_action(save_dir, action=request["post_action"])
                 else:
                     original_title = info.get('title', 'Unknown')
@@ -1047,7 +1084,7 @@ class MegaDownloader(ctk.CTk):
                     # Success
                     self.after(0, lambda: self.status_label.configure(text="Finished! Task Complete.", text_color="#2b8a3e"))
                     # Use the original (unsanitized) title in history for readability
-                    self.save_to_history(original_title)
+                    self.save_to_history(original_title, url=url)
                     self.perform_post_action(file_path, action=request["post_action"])
                     # Record successful download attempt
                     metrics.record_download_attempt(True)
@@ -1193,6 +1230,7 @@ class MegaDownloader(ctk.CTk):
                 self.after(0, lambda: self.eta_lbl.configure(text="Time Left: --"))
                 self.after(0, lambda: self.download_btn.configure(state="normal"))
                 self.after(0, lambda: self.cancel_btn.pack_forget())
+                self._download_in_progress = False
                 self.save_current_settings()
 
     def open_media(self, path, is_folder=False):

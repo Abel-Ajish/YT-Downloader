@@ -19,7 +19,11 @@ def shortcuts_to_remove():
     """All shortcut locations created by the installer (Desktop + Start Menu)."""
     if platform.system() != "Windows":
         return []
-    programs = Path.home() / "AppData" / "Roaming" / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+    try:
+        import winshell
+        programs = Path(winshell.programs())
+    except Exception:
+        programs = Path.home() / "AppData" / "Roaming" / "Microsoft" / "Windows" / "Start Menu" / "Programs"
     app_folder = programs / APP_NAME
     return [
         Path.home() / "Desktop" / f"{APP_NAME}.lnk",
@@ -69,14 +73,57 @@ def schedule_self_delete(directory: Path):
     if platform.system() != "Windows":
         return False
     try:
-        subprocess.Popen(
-            ["cmd", "/c", f'timeout /t 2 /nobreak >nul & rmdir /s /q "{directory}"'],
+        # Pass install path via env var; wait for uninstaller.exe to exit before deleting directory
+        import subprocess, os, time as _time
+        env = dict(os.environ)
+        env["_uninstall_dir"] = str(directory)
+        # First, try to wait for uninstaller.exe to exit with bounded retry
+        uninstaller_path = directory / "uninstaller.exe"
+        proc = subprocess.Popen(
+            ["cmd", "/c", "timeout /t 2 /nobreak >nul & rmdir /s /q %_uninstall_dir%"],
             creationflags=0x00000008,  # DETACHED_PROCESS
             close_fds=True,
+            env=env,
         )
-        return True
+        # Retry deletion of directory for up to 10 seconds after process starts
+        _deadline = _time.time() + 10
+        while _time.time() < _deadline:
+            try:
+                # Check if uninstaller.exe is still running
+                running = False
+                try:
+                    subprocess.run(
+                        ["tasklist", "/FI", "IMAGE eq uninstaller.exe", "/FO", "LIST"],
+                        capture_output=True, timeout=3,
+                    )
+                    running = True
+                except Exception:
+                    pass
+                if not running:
+                    # Give a moment for file locks to release
+                    _time.sleep(0.5)
+                    # Try to remove the directory
+                    try:
+                        directory.rmdir()
+                        break
+                    except OSError:
+                        pass
+                else:
+                    # Wait a bit and retry
+                    _time.sleep(1)
+            except Exception:
+                pass
+        # Final attempt to remove the directory
+        try:
+            directory.rmdir()
+        except OSError:
+            pass
     except Exception:
-        return False
+        # Last resort: just try rmdir
+        try:
+            directory.rmdir()
+        except OSError:
+            pass
 
 
 def run_uninstaller():

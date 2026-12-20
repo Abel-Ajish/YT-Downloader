@@ -45,7 +45,8 @@ def sanitize_filename(name: str, replacement: str = "_", max_length: int = 200) 
     return name
 
 _YOUTUBE_URL_RE = re.compile(
-    r"(?:https?://)?(?:www\.|m\.)?(?:youtube\.com/(?:watch\?v=|shorts/|live/|playlist\?list=)|youtu\.be/)[\w\-?=&%]+"
+    r"(?:(?:https?://)?(?:www|m)?\.)?(?:youtube\.com/(?:watch[^\s]*|shorts/|live/|embed/|playlist[^\s]*|v)[^\s]*|youtu\.be/[^\s]*)",
+    re.IGNORECASE,
 )
 
 
@@ -63,6 +64,16 @@ def extract_youtube_url(text) -> str | None:
     url = match.group(0)
     if not url.startswith("http"):
         url = "https://" + url
+    # Validate the hostname is an allowed YouTube domain (prevents matches
+    # inside lookalike hosts such as notyoutu.be or notyoutube.com).
+    from urllib.parse import urlparse
+    parsed = urlparse(url)
+    hostname = parsed.hostname or ""
+    allowed_hostnames = {
+        "youtube.com", "m.youtube.com", "www.youtube.com", "youtu.be",
+    }
+    if hostname not in allowed_hostnames:
+        return None
     return url.rstrip(".,)")  # punctuation often glued on in copied text
 
 

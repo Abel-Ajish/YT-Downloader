@@ -87,9 +87,21 @@ class AppInstaller(ctk.CTk):
             raise e
 
         # Remove staged leftovers from any previously interrupted install.
-        for _stale in INSTALL_DIR.glob(".dl-*.tmp"):
+        # Use a per-run staging subdirectory to avoid colliding with another
+        # concurrent or recently completed install.
+        _RUN_ID = f".run_{int(time.time()*1000)}"
+        _STAGING = INSTALL_DIR / _RUN_ID
+        for _stale in _STAGING.glob("*.tmp"):
             try:
                 _stale.unlink()
+            except OSError:
+                pass
+        # Also clean any staging older than 10 minutes (defensive)
+        _AGE_CUTOFF = time.time() - 600
+        for _stale in INSTALL_DIR.glob(".dl-*.tmp"):
+            try:
+                if _stale.stat().st_mtime < _AGE_CUTOFF:
+                    _stale.unlink()
             except OSError:
                 pass
         

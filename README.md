@@ -42,7 +42,7 @@ A production-ready, high-performance YouTube downloader with a modern guided UI,
 - **Background Worker Pool**: Keeps the UI 100% responsive during heavy network operations.
 - **Hardened Retries & Fallback**: Automatic safe-mode fallback and request snapshot replay on failure.
 - **Disk Space Check**: Validates free space before starting downloads.
-- **Mid-Flight Cancellation**: Abort active downloads instantly without dangling temp files or crashes.
+- **Mid-Flight Cancellation**: Abort active downloads instantly; yt-dlp reuses any partial .part data, leaving no waste.
 
 ### 🛠️ Automation & Post-Actions
 - Automatically open files, open folders, or **shutdown your PC** when downloads complete.
