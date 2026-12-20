@@ -91,3 +91,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with th
 - Ensure FFmpeg is installed and in PATH for full functionality
 - If downloads fail, try enabling "Safe Mode" in Advanced Settings
 - For update issues, check internet connection and GitHub API access
+
+<!-- entire-agent:begin -->
+Read .entire/agent-guide.md for this repository's workflow, source inspection, and verification guidance.
+@.entire/agent-guide.md
+<!-- entire-agent:end -->

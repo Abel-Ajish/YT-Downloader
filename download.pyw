@@ -393,7 +393,11 @@ class MegaDownloader(ctk.CTk):
         self.eta_lbl.pack(side="right", padx=10)
 
         # 5. Core Execution Action Controls
-        self.download_btn = ctk.CTkButton(self.main_container, text="⚡ EXECUTE DOWNLOAD TASK", font=("Arial", 14, "bold"), height=45, fg_color="#2b8a3e", hover_color="#237032", command=self.trigger_download)
+        # Use theme-aware colors for the primary download button
+        btn_fg = ctk.ThemeManager.theme.get("CTkButton", {}).get("fg_color", ["#2b8a3e"])[0]
+        btn_hover = ctk.ThemeManager.theme.get("CTkButton", {}).get("hover_color", ["#237032"])[0]
+        self.download_btn = ctk.CTkButton(self.main_container, text="⚡ EXECUTE DOWNLOAD TASK", font=("Arial", 14, "bold"), height=45,
+                                          fg_color=btn_fg, hover_color=btn_hover, command=self.trigger_download)
         self.download_btn.pack(pady=2, padx=40, fill="x")
 
         self.progress_bar = ctk.CTkProgressBar(self.main_container, height=12)
