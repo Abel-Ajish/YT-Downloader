@@ -2,52 +2,135 @@ import os
 import shutil
 import platform
 import subprocess
+import sys
 import tkinter as tk
 from tkinter import messagebox
 from pathlib import Path
 
+APP_NAME = "YT-Downloader"
+
+
+def install_dir() -> Path:
+    base = os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local"
+    return Path(base) / "YTDownloader"
+
+
+def shortcuts_to_remove():
+    """All shortcut locations created by the installer (Desktop + Start Menu)."""
+    if platform.system() != "Windows":
+        return []
+    programs = Path.home() / "AppData" / "Roaming" / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+    app_folder = programs / APP_NAME
+    return [
+        Path.home() / "Desktop" / f"{APP_NAME}.lnk",
+        app_folder / f"{APP_NAME}.lnk",
+        app_folder / f"Uninstall {APP_NAME}.lnk",
+    ]
+
+
 def remove_shortcuts():
-    """Remove desktop and start menu shortcuts on Windows."""
-    if platform.system() == "Windows":
-        desktop = Path(os.path.expanduser("~/Desktop"))
-        shortcut_name = "YT-Downloader.lnk"
-        shortcut_path = desktop / shortcut_name
-        if shortcut_path.exists():
-            os.remove(shortcut_path)
+    """Remove desktop/start-menu shortcuts and the (then empty) Start Menu folder."""
+    removed = []
+    for path in shortcuts_to_remove():
+        try:
+            if path.exists():
+                path.unlink()
+                removed.append(path)
+        except OSError:
+            pass
+    folder = path.parent if shortcuts_to_remove() else None
+    if folder is not None:
+        try:
+            folder.rmdir()  # only succeeds when empty
+        except OSError:
+            pass
+    return removed
+
+
+def stop_running_app():
+    """Stop a running YT-Downloader so its files are not locked during removal."""
+    if platform.system() != "Windows":
+        return
+    try:
+        subprocess.run(
+            ["taskkill", "/F", "/IM", f"{APP_NAME}.exe"],
+            capture_output=True, timeout=15,
+        )
+    except Exception:
+        pass  # not running (or already gone) is fine
+
+
+def schedule_self_delete(directory: Path):
+    """Delete *directory* shortly after this process exits.
+
+    Needed because this uninstaller usually runs from inside the install
+    directory, so its own exe is locked while it is running.
+    """
+    if platform.system() != "Windows":
+        return False
+    try:
+        subprocess.Popen(
+            ["cmd", "/c", f'timeout /t 2 /nobreak >nul & rmdir /s /q "{directory}"'],
+            creationflags=0x00000008,  # DETACHED_PROCESS
+            close_fds=True,
+        )
+        return True
+    except Exception:
+        return False
+
 
 def run_uninstaller():
     root = tk.Tk()
     root.withdraw()
-    
-    confirm = messagebox.askyesno("Confirm Uninstall", "Are you sure you want to completely remove YT-Downloader and all its components?")
-    
-    if confirm:
-        try:
-            # 1. Remove Shortcuts
-            remove_shortcuts()
-            
-            # 2. Identify install directory (assuming Local AppData for non-admin install)
-            install_dir = Path(os.getenv("LOCALAPPDATA")) / "YTDownloader"
-            
-            # 3. Identify settings directory
-            settings_dir = Path.home() / ".yt_downloader"
-            
-            remove_settings = messagebox.askyesno("Remove Data", "Do you also want to remove your settings and logs?")
-            
-            if install_dir.exists():
-                # We can't delete the uninstaller if it's running from inside the directory
-                # But if it's a temp file, we can.
-                shutil.rmtree(install_dir, ignore_errors=True)
-                
-            if remove_settings and settings_dir.exists():
-                shutil.rmtree(settings_dir, ignore_errors=True)
-                
-            messagebox.showinfo("Success", "YT-Downloader has been successfully removed from your computer.")
-            
-        except Exception as e:
-            messagebox.showerror("Error", f"An error occurred during uninstallation: {str(e)}")
-    
+
+    confirm = messagebox.askyesno(
+        "Confirm Uninstall",
+        "Are you sure you want to completely remove YT-Downloader and all its components?",
+    )
+    if not confirm:
+        root.destroy()
+        return
+
+    try:
+        # 1. Stop the app so none of its files are locked.
+        stop_running_app()
+
+        # 2. Shortcuts (desktop + start menu).
+        remove_shortcuts()
+
+        # 3. Install directory.
+        directory = install_dir()
+        scheduled = False
+        if directory.exists():
+            shutil.rmtree(directory, ignore_errors=True)
+            if directory.exists():
+                # Our own exe is running from inside it; finish after exit.
+                scheduled = schedule_self_delete(directory)
+
+        # 4. Optional user data (settings, themes, logs).
+        settings_dir = Path.home() / ".yt_downloader"
+        remove_settings = messagebox.askyesno(
+            "Remove Data", "Do you also want to remove your settings and logs?"
+        )
+        if remove_settings and settings_dir.exists():
+            shutil.rmtree(settings_dir, ignore_errors=True)
+
+        if directory.exists() and not scheduled:
+            messagebox.showwarning(
+                "Remove the rest manually",
+                f"Removed most of YT-Downloader, but could not delete:\n{directory}\n"
+                "Close any running YT-Downloader windows and delete the folder manually.",
+            )
+        else:
+            messagebox.showinfo(
+                "Success", "YT-Downloader has been successfully removed from your computer."
+            )
+
+    except Exception as e:
+        messagebox.showerror("Error", f"An error occurred during uninstallation: {e}")
+
     root.destroy()
+
 
 if __name__ == "__main__":
     run_uninstaller()

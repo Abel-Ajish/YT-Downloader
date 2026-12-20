@@ -14,26 +14,18 @@ import hashlib
 # Constants
 GITHUB_REPO = "Abel-Ajish/YT-Downloader"
 APP_NAME = "YT-Downloader"
-INSTALL_DIR = Path(os.getenv("LOCALAPPDATA")) / "YTDownloader"
-# Using a stable Python 3.11 installer for Windows
-PYTHON_INSTALLER_URL = "https://www.python.org/ftp/python/3.11.5/python-3.11.5-amd64.exe"
-# These would be the actual download URLs from GitHub Releases
-APP_EXE_URL = f"https://github.com/{GITHUB_REPO}/releases/latest/download/YT-Downloader.exe"
-UNINSTALLER_EXE_URL = f"https://github.com/{GITHUB_REPO}/releases/latest/download/uninstaller.exe"
-
-import ctypes
-
-def is_admin():
-    try:
-        return ctypes.windll.shell32.IsUserAnAdmin()
-    except:
-        return False
+# Pinned release version (keep in sync with VERSION in download.pyw).
+# NOTE: never use releases/latest - GitHub excludes prereleases from "latest".
+APP_VERSION = "v1.1.0"
+INSTALL_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "YTDownloader"
+APP_EXE_URL = f"https://github.com/{GITHUB_REPO}/releases/download/{APP_VERSION}/YT-Downloader.exe"
+UNINSTALLER_EXE_URL = f"https://github.com/{GITHUB_REPO}/releases/download/{APP_VERSION}/uninstaller.exe"
 
 class AppInstaller(ctk.CTk):
     def __init__(self):
         super().__init__()
         
-        self.title(f"{APP_NAME} Production Setup")
+        self.title(f"{APP_NAME} Setup {APP_VERSION}")
         self.geometry("550x450")
         self.resizable(False, False)
         
@@ -41,6 +33,10 @@ class AppInstaller(ctk.CTk):
         self.attributes("-topmost", True)
         self.after(500, lambda: self.attributes("-topmost", False))
         
+        self._pending_ui_events = set()
+        self._closed = False
+        self.protocol("WM_DELETE_WINDOW", self.on_closing)
+
         self.grid_columnconfigure(0, weight=1)
         
         self.label = ctk.CTkLabel(self, text=f"Welcome to {APP_NAME} Setup", font=("Arial", 22, "bold"))
@@ -59,49 +55,29 @@ class AppInstaller(ctk.CTk):
         self.install_btn = ctk.CTkButton(self, text="🚀 START INSTALLATION", height=45, font=("Arial", 14, "bold"), command=self.start_installation)
         self.install_btn.pack(pady=15)
         
-    def log(self, message):
+    def _log_append(self, message):
         self.log_box.insert("end", message + "\n")
         self.log_box.see("end")
+
+    def log(self, message):
+        """Thread-safe log: Tk widgets may only be touched from the main thread."""
+        if threading.current_thread() is threading.main_thread():
+            self._log_append(message)
+        else:
+            try:
+                self.after(0, self._log_append, message)
+            except Exception:
+                pass  # window already destroyed during shutdown
+
+    def _set_progress(self, fraction):
+        if threading.current_thread() is threading.main_thread():
+            self.progress_bar.set(fraction)
+        else:
+            try:
+                self.after(0, self.progress_bar.set, fraction)
+            except Exception:
+                pass
         
-    def check_python(self):
-        self.log("Checking for Python...")
-        try:
-            subprocess.check_output(["python", "--version"])
-            self.log("Python is already installed.")
-            return True
-        except:
-            self.log("Python not found.")
-            return False
-
-    def install_python(self):
-        self.log("Downloading Python installer...")
-        try:
-            r = requests.get(PYTHON_INSTALLER_URL, stream=True, timeout=30)
-            r.raise_for_status() # Check for HTTP errors
-            
-            temp_installer = Path(os.getenv("TEMP")) / "python_installer.exe"
-            with open(temp_installer, 'wb') as f:
-                for chunk in r.iter_content(chunk_size=8192):
-                    f.write(chunk)
-            
-            self.log("Running Python installer... This may take a few minutes.")
-            # /quiet PrependPath=1 InstallAllUsers=0
-            process = subprocess.Popen([str(temp_installer), "/quiet", "PrependPath=1"], shell=True)
-            process.wait()
-            
-            if process.returncode != 0:
-                self.log(f"Python installer exited with code {process.returncode}")
-                return False
-                
-            self.log("Python installation successful.")
-            return True
-        except requests.exceptions.RequestException as e:
-            self.log(f"Network error downloading Python: {e}")
-            return False
-        except Exception as e:
-            self.log(f"Python installation failed: {e}")
-            return False
-
     def download_app_files(self):
         self.log(f"Creating installation directory at {INSTALL_DIR}")
         try:
@@ -109,6 +85,13 @@ class AppInstaller(ctk.CTk):
         except Exception as e:
             self.log(f"Failed to create directory: {e}")
             raise e
+
+        # Remove staged leftovers from any previously interrupted install.
+        for _stale in INSTALL_DIR.glob(".dl-*.tmp"):
+            try:
+                _stale.unlink()
+            except OSError:
+                pass
         
         def _compute_sha256(path):
             h = hashlib.sha256()
@@ -151,7 +134,7 @@ class AppInstaller(ctk.CTk):
                     f.write(chunk)
                     downloaded += len(chunk)
                     if total_size > 0:
-                        self.progress_bar.set(progress_lo + (downloaded / total_size) * progress_span)
+                        self._set_progress(progress_lo + (downloaded / total_size) * progress_span)
             expected = _fetch_expected_hash(url)
             if expected:
                 actual = _compute_sha256(tmp_path)
@@ -187,7 +170,7 @@ class AppInstaller(ctk.CTk):
                     os.replace(str(tmp_path), str(final_path))
             staged.clear()
 
-            self.progress_bar.set(0.9)
+            self._set_progress(0.9)
             self.log("All components downloaded successfully.")
         except Exception as e:
             self.log(f"Download error: {e} - existing installation left unchanged.")
@@ -242,35 +225,40 @@ class AppInstaller(ctk.CTk):
                 self.log(f"Failed to create shortcuts: {e}")
 
     def start_installation(self):
-        if not is_admin():
-            self.log("Requesting Administrator privileges...")
-            # Re-run the installer with admin rights
-            ctypes.windll.shell32.ShellExecuteW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_int]
-            ctypes.windll.shell32.ShellExecuteW.restype = ctypes.c_ssize_t
-            ret = ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, subprocess.list2cmdline(sys.argv), None, 1)
-            if ret <= 32:
-                self.log(f"Failed to elevate: ShellExecuteW returned {ret}")
-                return
-            self.destroy()
-            return
-
+        # Per-user install (LOCALAPPDATA + user shortcuts): no admin needed.
         self.install_btn.configure(state="disabled", text="INSTALLING...")
         threading.Thread(target=self.run_install_process, daemon=True).start()
 
     def _run_in_main_thread(self, fn, *args, **kwargs):
         """Run a blocking function (like messagebox) on the main thread and wait for the result."""
+        if getattr(self, "_closed", False):
+            return None  # window closing: cancelled (falsy -> callers stop)
         ev = threading.Event()
         result = {'value': None}
+        self._pending_ui_events.add(ev)
 
         def _call():
             try:
-                result['value'] = fn(*args, **kwargs)
+                if not self._closed:
+                    result['value'] = fn(*args, **kwargs)
             finally:
+                self._pending_ui_events.discard(ev)
                 ev.set()
 
-        self.after(0, _call)
+        try:
+            self.after(0, _call)
+        except Exception:
+            self._pending_ui_events.discard(ev)
+            return None
         ev.wait()
         return result['value']
+
+    def on_closing(self):
+        self._closed = True
+        for _ev in list(self._pending_ui_events):
+            _ev.set()
+        self._pending_ui_events.clear()
+        self.destroy()
 
     def run_install_process(self):
         try:
@@ -283,12 +271,6 @@ class AppInstaller(ctk.CTk):
                     return
                 self.log("Proceeding with upgrade/reinstall...")
 
-            if not self.check_python():
-                if self._run_in_main_thread(messagebox.askyesno, "Python Missing", "Python is required but not found. Install it now?"):
-                    if not self.install_python():
-                        self._run_in_main_thread(messagebox.showerror, "Error", "Python installation failed. Please install it manually.")
-                        return
-            
             self.download_app_files()
 
             # Ensure updater helper (updater.py) is bundled into the install dir so
