@@ -127,70 +127,71 @@ class AppInstaller(ctk.CTk):
                 return None
             return None
 
-        try:
-            # 1. Download Main App
-            self.log("Downloading Main Application...")
-            r = requests.get(APP_EXE_URL, stream=True, timeout=30)
+        # Download + validate EVERYTHING to temp files in INSTALL_DIR first,
+        # and only replace the installed executables once all downloads and
+        # checksum checks succeed. A failure therefore preserves any working
+        # existing installation (deleting the targets directly would not).
+        import tempfile
+
+        staged = []  # (temp_path, final_path)
+
+        def _download_to_temp(url, label, progress_lo, progress_span):
+            self.log(f"Downloading {label}...")
+            r = requests.get(url, stream=True, timeout=30)
             if r.status_code != 200:
-                self.log(f"Server returned status {r.status_code} for Main App")
-                raise requests.exceptions.HTTPError(f"Status {r.status_code}")
-                
+                self.log(f"Server returned status {r.status_code} for {label}")
+                raise requests.exceptions.HTTPError(f"Status {r.status_code} for {label}")
             total_size = int(r.headers.get('content-length', 0))
             downloaded = 0
-            main_path = INSTALL_DIR / "YT-Downloader.exe"
-            with open(main_path, 'wb') as f:
+            fd, tmp_name = tempfile.mkstemp(dir=str(INSTALL_DIR), prefix=".dl-", suffix=".tmp")
+            tmp_path = Path(tmp_name)
+            staged.append((tmp_path, None))  # tracked for cleanup on failure
+            with os.fdopen(fd, 'wb') as f:
                 for chunk in r.iter_content(chunk_size=8192):
                     f.write(chunk)
                     downloaded += len(chunk)
                     if total_size > 0:
-                        self.progress_bar.set(0.3 + (downloaded / total_size) * 0.5)
-
-            # Verify SHA256 if available
-            expected = _fetch_expected_hash(APP_EXE_URL)
+                        self.progress_bar.set(progress_lo + (downloaded / total_size) * progress_span)
+            expected = _fetch_expected_hash(url)
             if expected:
-                actual = _compute_sha256(main_path)
+                actual = _compute_sha256(tmp_path)
                 if actual.lower() != expected.lower():
-                    self.log(f"Checksum mismatch for main app: expected {expected}, got {actual}")
-                    raise IOError("Downloaded main application failed integrity check")
-            
-            # 2. Download Uninstaller
-            self.log("Downloading Uninstaller...")
-            r = requests.get(UNINSTALLER_EXE_URL, stream=True, timeout=30)
-            if r.status_code == 200:
-                uninstaller_path = INSTALL_DIR / "uninstaller.exe"
-                with open(uninstaller_path, 'wb') as f:
-                    for chunk in r.iter_content(chunk_size=8192):
-                        f.write(chunk)
+                    self.log(f"Checksum mismatch for {label}: expected {expected}, got {actual}")
+                    raise IOError(f"Downloaded {label} failed integrity check")
+            return tmp_path
 
-                expected_u = _fetch_expected_hash(UNINSTALLER_EXE_URL)
-                if expected_u:
-                    actual_u = _compute_sha256(uninstaller_path)
-                    if actual_u.lower() != expected_u.lower():
-                        self.log(f"Checksum mismatch for uninstaller: expected {expected_u}, got {actual_u}")
-                        raise IOError("Downloaded uninstaller failed integrity check")
-            else:
-                self.log(f"Warning: Could not download uninstaller (Status {r.status_code})")
-            
+        def _cleanup_staged():
+            for tmp_path, _final in staged:
+                try:
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+                except Exception as e:
+                    self.log(f"Warning: failed to clean up {tmp_path}: {e}")
+            staged.clear()
+
+        try:
+            main_tmp = _download_to_temp(APP_EXE_URL, "Main Application", 0.3, 0.5)
+            staged[-1] = (main_tmp, INSTALL_DIR / "YT-Downloader.exe")
+
+            uninstaller_tmp = None
+            try:
+                uninstaller_tmp = _download_to_temp(UNINSTALLER_EXE_URL, "Uninstaller", 0.8, 0.1)
+                staged[-1] = (uninstaller_tmp, INSTALL_DIR / "uninstaller.exe")
+            except Exception as e:
+                # Uninstaller is optional: keep any existing one untouched.
+                self.log(f"Warning: could not download uninstaller: {e}")
+
+            # All downloads validated -> atomically replace installed files.
+            for tmp_path, final_path in list(staged):
+                if final_path is not None:
+                    os.replace(str(tmp_path), str(final_path))
+            staged.clear()
+
             self.progress_bar.set(0.9)
             self.log("All components downloaded successfully.")
-        except IOError:
-            # Integrity check failure - clean up partial files and re-raise
-            self.log("Download integrity check failed - aborting.")
-            for p in [INSTALL_DIR / "YT-Downloader.exe", INSTALL_DIR / "uninstaller.exe"]:
-                try:
-                    if p.exists():
-                        p.unlink()
-                except Exception as e:
-                    self.log(f"Warning: failed to clean up {p}: {e}")
-            raise
         except Exception as e:
-            self.log(f"Download error: {e}")
-            for p in [INSTALL_DIR / "YT-Downloader.exe", INSTALL_DIR / "uninstaller.exe"]:
-                try:
-                    if p.exists():
-                        p.unlink()
-                except Exception as e2:
-                    self.log(f"Warning: failed to clean up {p}: {e2}")
+            self.log(f"Download error: {e} - existing installation left unchanged.")
+            _cleanup_staged()
             raise
 
     def create_shortcuts(self):
