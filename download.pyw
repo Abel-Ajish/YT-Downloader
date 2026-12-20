@@ -28,11 +28,15 @@ from tkinter import filedialog, messagebox
 from logger_config import setup_logging
 from dependency_manager import check_dependencies
 from settings_manager import SettingsManager
-from utils import sanitize_filename
+from utils import sanitize_filename, extract_youtube_url
 from theme_manager import ThemeManager, auto_load_saved_theme
 
 # Initialize logging
 logger = setup_logging()
+
+
+class DownloadCancelledError(Exception):
+    """Raised by the progress hook when the user cancels a download."""
 
 
 def is_valid_youtube_url(url: str) -> bool:
@@ -192,6 +196,10 @@ class MegaDownloader(ctk.CTk):
         self.thumbnail_image = None
         self._pending_ui_events = set()
         self._ui_closed = False
+        self._cancel_event = threading.Event()
+        self._last_clipboard_url = ""
+        self._current_step = 1
+        self._adv_expanded = False
 
         # --- UI LAYOUT ---
         self._build_ui()
@@ -202,6 +210,7 @@ class MegaDownloader(ctk.CTk):
         
         # --- INITIAL CHECKS ---
         self.after(100, self._initial_checks)
+        self.after(2500, self._poll_clipboard)
 
     def _initial_checks(self):
         """Perform first-run checks."""
@@ -261,6 +270,9 @@ class MegaDownloader(ctk.CTk):
         self.update_btn = ctk.CTkButton(self.top_info_frame, text="Check for Updates", width=120, height=24, font=("Arial", 10, "bold"), command=self.check_updates)
         self.update_btn.pack(side="right")
 
+        self.step_lbl = ctk.CTkLabel(self.main_container, text="Step 1 of 3: Paste a link", font=("Arial", 11, "bold"), text_color="gray")
+        self.step_lbl.pack(pady=(2, 0))
+
         # 1. URL Input Section
         self.url_label = ctk.CTkLabel(self.main_container, text="YouTube URL Link:", font=("Arial", 11, "bold"))
         self.url_label.pack(anchor="w", padx=40, pady=(5, 0))
@@ -303,6 +315,15 @@ class MegaDownloader(ctk.CTk):
         
         self.loc_btn = ctk.CTkButton(self.loc_frame, text="Change", width=90, height=28, command=self.choose_folder)
         self.loc_btn.pack(side="right")
+
+        self.nav_frame = ctk.CTkFrame(self.main_container, fg_color="transparent")
+        self.nav_frame.pack(pady=(4, 2), padx=40, fill="x")
+
+        self.continue_btn = ctk.CTkButton(self.nav_frame, text="Continue to options \u2192", height=36, font=("Arial", 12, "bold"), command=self._go_to_step2)
+        self.continue_btn.pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+        self.back_btn = ctk.CTkButton(self.nav_frame, text="\u2190 Back to link", height=36, width=150, fg_color=("gray85", "gray25"), text_color=("black", "white"), command=lambda: self._set_step(1))
+        # Hidden until step 2 (managed by _set_step)
 
         # 3. Features & Settings Dashboard
         self.settings_frame = ctk.CTkFrame(self.main_container)
@@ -384,6 +405,13 @@ class MegaDownloader(ctk.CTk):
             self.telemetry_switch.deselect()
         self.telemetry_switch.pack(anchor="w", pady=(6, 0))
 
+        self.clipboard_switch = ctk.CTkSwitch(self.adv_right, text="Auto-detect copied link", font=("Arial", 9))
+        if self.settings_mgr.get("auto_clipboard_detect", True):
+            self.clipboard_switch.select()
+        else:
+            self.clipboard_switch.deselect()
+        self.clipboard_switch.pack(anchor="w", pady=(2, 0))
+
         # 4. Progress Statistics Tracking Panel
         self.stats_frame = ctk.CTkFrame(self.main_container, height=40, fg_color="transparent")
         self.stats_frame.pack(fill="x", padx=40, pady=2)
@@ -402,6 +430,10 @@ class MegaDownloader(ctk.CTk):
                                           fg_color=btn_fg, hover_color=btn_hover, command=self.trigger_download)
         self.download_btn.pack(pady=2, padx=40, fill="x")
 
+        self.cancel_btn = ctk.CTkButton(self.main_container, text="\u2716 Cancel Download", height=32, font=("Arial", 11, "bold"), fg_color="#c92a2a", hover_color="#a61e1e", command=self.cancel_download)
+        self.cancel_btn.pack(pady=2, padx=40, fill="x")
+        self.cancel_btn.pack_forget()
+
         self.progress_bar = ctk.CTkProgressBar(self.main_container, height=12)
         self.progress_bar.pack(pady=5, padx=40, fill="x")
         self.progress_bar.set(0)
@@ -412,6 +444,82 @@ class MegaDownloader(ctk.CTk):
         # 5.5 Download History Button
         self.history_btn = ctk.CTkButton(self.main_container, text="📜 View Download History", height=28, fg_color=("gray85", "gray25"), text_color=("black", "white"), hover_color=("gray75", "gray35"), border_width=1, command=self.show_history, font=("Arial", 10))
         self.history_btn.pack(pady=(0, 10))
+
+        self._set_step(1)
+
+    def _set_step(self, step):
+        """Step wizard: 1 = link, 2 = options, 3 = downloading."""
+        self._current_step = step
+        self.step_lbl.configure(text={
+            1: "Step 1 of 3: Paste a link",
+            2: "Step 2 of 3: Choose options",
+            3: "Step 3 of 3: Downloading",
+        }[step])
+        if step == 1:
+            for w in (self.settings_frame, self.adv_header, self.adv_frame,
+                      self.stats_frame, self.download_btn, self.progress_bar,
+                      self.cancel_btn):
+                w.pack_forget()
+            self.back_btn.pack_forget()
+            self.continue_btn.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        else:
+            self.settings_frame.pack(pady=5, padx=40, fill="x", after=self.loc_frame)
+            self.adv_header.pack(pady=5, padx=40, fill="x", after=self.settings_frame)
+            if self._adv_expanded:
+                self.adv_frame.pack(pady=5, padx=40, fill="x", after=self.adv_header)
+                _after = self.adv_frame
+            else:
+                _after = self.adv_header
+            self.download_btn.pack(pady=2, padx=40, fill="x", after=_after)
+            self.continue_btn.pack_forget()
+            self.back_btn.pack(side="right", padx=(6, 0))
+
+    def _go_to_step2(self):
+        """Validate the pasted link, then advance to the options step."""
+        url = self.url_entry.get().strip()
+        if not is_valid_youtube_url(url):
+            self.status_label.configure(
+                text="Paste a valid YouTube link first (watch / shorts / playlist).",
+                text_color="#c92a2a")
+            self.url_entry.focus_set()
+            return
+        self.on_url_change()  # ensure metadata fetch is running
+        self._set_step(2)
+
+    def _show_download_widgets(self):
+        """Step 3: reveal progress/stats/cancel while downloading."""
+        self._set_step(3)
+        self.stats_frame.pack(fill="x", padx=40, pady=2, after=self.download_btn)
+        self.progress_bar.pack(pady=5, padx=40, fill="x", after=self.stats_frame)
+        self.cancel_btn.pack(pady=2, padx=40, fill="x", after=self.progress_bar)
+
+    def cancel_download(self):
+        self._cancel_event.set()
+        self.status_label.configure(text="Cancelling\u2026", text_color="#e8590c")
+
+    def _poll_clipboard(self):
+        """Auto-detect a copied YouTube link and fill the URL field."""
+        if self._ui_closed:
+            return
+        self.after(2500, self._poll_clipboard)
+        try:
+            if self.clipboard_switch.get() != 1:
+                return
+            text = self.clipboard_get()
+        except Exception:
+            return
+        url = extract_youtube_url(text)
+        if not url or url == self._last_clipboard_url:
+            return
+        self._last_clipboard_url = url
+        if url == self.url_entry.get().strip():
+            return
+        self.url_entry.delete(0, "end")
+        self.url_entry.insert(0, url)
+        self.on_url_change()
+        self.status_label.configure(
+            text="Link detected from clipboard \u2014 review, then Continue",
+            text_color="#1c7ed6")
 
     def on_url_change(self, event=None):
         url = self.url_entry.get().strip()
@@ -562,10 +670,12 @@ class MegaDownloader(ctk.CTk):
 
     def toggle_advanced(self):
         if self.adv_frame.winfo_viewable():
+            self._adv_expanded = False
             self.adv_frame.pack_forget()
             self.adv_toggle_btn.configure(text="▶ Show Advanced Settings")
         else:
             # Insert after the header button
+            self._adv_expanded = True
             self.adv_frame.pack(pady=5, padx=40, fill="x", after=self.adv_header)
             self.adv_toggle_btn.configure(text="▼ Hide Advanced Settings")
 
@@ -638,6 +748,8 @@ class MegaDownloader(ctk.CTk):
         self.save_current_settings()
 
     def yt_dlp_hook(self, d):
+        if self._cancel_event.is_set():
+            raise DownloadCancelledError("Download cancelled by user")
         if d['status'] == 'downloading':
             try:
                 total = d.get('total_bytes') or d.get('total_bytes_estimate') or 0
@@ -687,6 +799,11 @@ class MegaDownloader(ctk.CTk):
         }
 
     def trigger_download(self):
+        if self._current_step == 1:
+            self._go_to_step2()
+            return
+        self._cancel_event.clear()
+        self._show_download_widgets()
         # Capture on main thread, then dispatch to a runtime thread.
         request = self._capture_download_request()
         threading.Thread(target=self.run_download, kwargs={'request': request}, daemon=True).start()
@@ -842,6 +959,9 @@ class MegaDownloader(ctk.CTk):
                                         if os.path.getmtime(fp) > now - 5:  # modified within last 5 seconds
                                             possible_files.append(f)
                                     except OSError:
+                                        if self._cancel_event.is_set():
+                                            self.after(0, lambda: self.status_label.configure(text="Download cancelled.", text_color="#e8590c"))
+                                            return
                                         pass
                             if possible_files:
                                 # Sort by modification time, newest first
@@ -873,6 +993,9 @@ class MegaDownloader(ctk.CTk):
                         if size == 0:
                             raise IOError("Downloaded file has zero size")
                     except Exception as fexc:
+                        if self._cancel_event.is_set():
+                            self.after(0, lambda: self.status_label.configure(text="Download cancelled.", text_color="#e8590c"))
+                            return
                         logger.warning(f"Download verification failed for {file_path}: {fexc}")
                         raise
 
@@ -885,6 +1008,9 @@ class MegaDownloader(ctk.CTk):
                     metrics.record_download_attempt(True)
                     
         except yt_dlp.utils.DownloadError as de:
+            if self._cancel_event.is_set():
+                self.after(0, lambda: self.status_label.configure(text="Download cancelled.", text_color="#e8590c"))
+                return
             # Handle specific download errors with user guidance
             error_msg = str(de)
             if "HTTP Error 429" in error_msg:
@@ -916,6 +1042,9 @@ class MegaDownloader(ctk.CTk):
                 return
 
         except requests.exceptions.RequestException as re:
+            if self._cancel_event.is_set():
+                self.after(0, lambda: self.status_label.configure(text="Download cancelled.", text_color="#e8590c"))
+                return
             # Handle network-specific errors
             if isinstance(re, requests.exceptions.Timeout):
                 user_msg = "Network timeout. Please check your connection and try again."
@@ -950,6 +1079,9 @@ class MegaDownloader(ctk.CTk):
                 return
 
         except OSError as ose:
+            if self._cancel_event.is_set():
+                self.after(0, lambda: self.status_label.configure(text="Download cancelled.", text_color="#e8590c"))
+                return
             # Handle file system errors
             if ose.errno == errno.ENOSPC:
                 user_msg = "Insufficient disk space. Please free up space and try again."
@@ -967,6 +1099,9 @@ class MegaDownloader(ctk.CTk):
             metrics.record_download_attempt(False)
 
         except ValueError as ve:
+            if self._cancel_event.is_set():
+                self.after(0, lambda: self.status_label.configure(text="Download cancelled.", text_color="#e8590c"))
+                return
             # Handle value errors (invalid input, etc.)
             user_msg = f"Invalid input: {str(ve)}"
 
@@ -986,6 +1121,9 @@ class MegaDownloader(ctk.CTk):
                 return
 
         except Exception as e:
+            if self._cancel_event.is_set():
+                self.after(0, lambda: self.status_label.configure(text="Download cancelled.", text_color="#e8590c"))
+                return
             # Handle any other unexpected exceptions
             logger.error(f"Unexpected error: {str(e)}")
             logger.error(traceback.format_exc())
@@ -1009,6 +1147,7 @@ class MegaDownloader(ctk.CTk):
                 self.after(0, lambda: self.speed_lbl.configure(text="Speed: --"))
                 self.after(0, lambda: self.eta_lbl.configure(text="Time Left: --"))
                 self.after(0, lambda: self.download_btn.configure(state="normal"))
+                self.after(0, lambda: self.cancel_btn.pack_forget())
                 self.save_current_settings()
 
     def open_media(self, path, is_folder=False):
@@ -1360,6 +1499,10 @@ class MegaDownloader(ctk.CTk):
             settings["telemetry_opt_in"] = self.telemetry_switch.get() == 1
         except Exception:
             settings["telemetry_opt_in"] = self.settings_mgr.get("telemetry_opt_in", False)
+        try:
+            settings["auto_clipboard_detect"] = self.clipboard_switch.get() == 1
+        except Exception:
+            settings["auto_clipboard_detect"] = self.settings_mgr.get("auto_clipboard_detect", True)
         self.settings_mgr.save_settings(settings)
 
     def _show_metrics(self):

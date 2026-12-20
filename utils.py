@@ -43,6 +43,28 @@ def sanitize_filename(name: str, replacement: str = "_", max_length: int = 200) 
 
     return name
 
+_YOUTUBE_URL_RE = re.compile(
+    r"(?:https?://)?(?:www\.|m\.)?(?:youtube\.com/(?:watch\?v=|shorts/|live/|playlist\?list=)|youtu\.be/)[\w\-?=&%]+"
+)
+
+
+def extract_youtube_url(text) -> str | None:
+    """Return the first YouTube URL found in *text*, or None.
+
+    Used by clipboard auto-detection so arbitrary copied text (chat
+    messages, docs, ...) yields just the link, normalized to https://.
+    """
+    if not text or not isinstance(text, str):
+        return None
+    match = _YOUTUBE_URL_RE.search(text.strip())
+    if not match:
+        return None
+    url = match.group(0)
+    if not url.startswith("http"):
+        url = "https://" + url
+    return url.rstrip(".,)")  # punctuation often glued on in copied text
+
+
 def safe_join(base_dir: str, filename: str) -> str:
     """Join base_dir and filename ensuring the result is inside base_dir.
 

@@ -1,5 +1,5 @@
 import pytest
-from utils import sanitize_filename, safe_join
+from utils import sanitize_filename, safe_join, extract_youtube_url
 
 
 def test_sanitize_basic():
@@ -24,6 +24,32 @@ def test_sanitize_empty_replacement_does_not_crash():
     safe = sanitize_filename('foo___bar', replacement='')
     assert safe == 'foo___bar'
     assert safe != ''
+
+
+def test_extract_youtube_url_watch():
+    assert extract_youtube_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ") == \
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+
+
+def test_extract_youtube_url_short_link():
+    assert extract_youtube_url("https://youtu.be/dQw4w9WgXcQ") == "https://youtu.be/dQw4w9WgXcQ"
+
+
+def test_extract_youtube_url_embedded_in_text():
+    text = "check this out https://www.youtube.com/shorts/abc123XYZ_- later"
+    assert extract_youtube_url(text) == "https://www.youtube.com/shorts/abc123XYZ_-"
+
+
+def test_extract_youtube_url_schemeless():
+    assert extract_youtube_url("www.youtube.com/watch?v=abc123") == \
+        "https://www.youtube.com/watch?v=abc123"
+
+
+def test_extract_youtube_url_none_for_non_youtube():
+    assert extract_youtube_url("https://vimeo.com/12345") is None
+    assert extract_youtube_url("just some copied text") is None
+    assert extract_youtube_url("") is None
+    assert extract_youtube_url(None) is None
 
 
 def test_safe_join_raises_on_traversal():
