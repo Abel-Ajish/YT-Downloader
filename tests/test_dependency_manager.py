@@ -153,10 +153,11 @@ def test_ffmpeg_commands_windows_winget():
     with patch("dependency_manager.platform.system", return_value="Windows"), \
             patch("dependency_manager.shutil.which", return_value="C:\\winget.exe"):
         commands = dm.get_ffmpeg_install_commands()
+        install_command = dm.get_install_command()
     assert commands == [["winget", "install", "--id", "Gyan.FFmpeg", "-e",
                          "--accept-source-agreements", "--accept-package-agreements"]]
     assert all(isinstance(c, list) for c in commands)
-    assert dm.get_install_command().startswith("winget install")
+    assert install_command.startswith("winget install")
 
 
 def test_ffmpeg_commands_linux_apt_and_missing_managers():
