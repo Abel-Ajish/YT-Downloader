@@ -11,6 +11,8 @@ from tkinter import messagebox
 from pathlib import Path
 import hashlib
 
+from dependency_manager import collect_report, install_ffmpeg
+
 # Constants
 GITHUB_REPO = "Abel-Ajish/YT-Downloader"
 APP_NAME = "YT-Downloader"
@@ -179,6 +181,55 @@ class AppInstaller(ctk.CTk):
             _cleanup_staged()
             raise
 
+    def ensure_dependencies(self):
+        """Check system dependencies; offer to install FFmpeg if missing.
+
+        Runs on the install worker thread, so pip/winget subprocesses never
+        block the UI (dialogs go through _run_in_main_thread). Never aborts
+        the install: without FFmpeg the app runs in Safe Mode and says so.
+        yt-dlp needs no check here -- it is bundled inside the downloaded
+        YT-Downloader.exe and verified at app startup.
+        """
+        self.log("Checking dependencies (FFmpeg, FFprobe)...")
+        try:
+            report = collect_report(include_python_packages=False, include_yt_dlp=False)
+        except Exception as e:
+            self.log(f"Warning: dependency check failed: {e}")
+            return
+        for status in report.statuses:
+            state = "OK" if status.installed else "MISSING"
+            self.log(f"  {state} {status.name}: {status.detail}")
+        self.log("  yt-dlp: bundled inside YT-Downloader.exe (checked at app startup)")
+
+        missing = [s for s in report.statuses
+                   if s.name in ("ffmpeg", "ffprobe") and not s.installed]
+        if not missing:
+            return
+        names = ", ".join(s.name for s in missing)
+        if not self._run_in_main_thread(
+                messagebox.askyesno, "FFmpeg Missing",
+                f"{names} was not found. FFmpeg is needed to merge video/audio "
+                "streams and for MP3 conversion.\n\n"
+                "Would you like to attempt an automated installation?"):
+            self.log(f"Warning: {names} not installed; YT-Downloader will run "
+                     "in Safe Mode for affected formats.")
+            return
+        self.log("Installing FFmpeg (this can take a few minutes)...")
+        ok, message = install_ffmpeg()
+        self.log(message)
+        if ok:
+            try:
+                report = collect_report(include_python_packages=False, include_yt_dlp=False)
+                for status in report.statuses:
+                    if status.name in ("ffmpeg", "ffprobe"):
+                        state = "OK" if status.installed else "MISSING"
+                        self.log(f"  {state} {status.name}: {status.detail}")
+            except Exception as e:
+                self.log(f"Warning: could not re-check FFmpeg after install: {e}")
+        else:
+            self.log("Warning: FFmpeg automated install failed; YT-Downloader "
+                     "will run in Safe Mode for affected formats.")
+
     def create_shortcuts(self):
         if platform.system() == "Windows":
             try:
@@ -292,6 +343,11 @@ class AppInstaller(ctk.CTk):
                     self.log("No updater.py found beside installer; skipping bundling of updater helper.")
             except Exception as e:
                 self.log(f"Failed to bundle updater helper: {e}")
+
+            try:
+                self.ensure_dependencies()
+            except Exception as e:
+                self.log(f"Warning: dependency check/install failed: {e}")
 
             self.create_shortcuts()
             

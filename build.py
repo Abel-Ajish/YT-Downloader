@@ -19,6 +19,13 @@ def build():
         print(f"Error: Missing required files for build: {', '.join(missing_files)}")
         sys.exit(1)
 
+    # 1b. Ensure Tcl/Tk script libraries the specs bundle are present
+    print("\nPreparing Tcl/Tk build assets...")
+    prep = subprocess.run([sys.executable, os.path.join('scripts', 'prepare_build_assets.py')])
+    if prep.returncode != 0:
+        print("Error: Tcl/Tk build asset preparation failed (see above).")
+        sys.exit(1)
+
     # 2. Ensure output directories are clean
     for folder in ['build', 'dist']:
         if os.path.exists(folder):
@@ -36,7 +43,9 @@ def build():
     # 3. Build the Uninstaller
     print("\nBuilding Uninstaller (uninstaller.exe)...")
     # We'll create a simple spec for the uninstaller on the fly or use a direct command
-    run_command("pyinstaller --noconfirm --onefile --windowed --name uninstaller uninstaller.py")
+    # Use the spec (not CLI args): CLI generation would overwrite
+    # uninstaller.spec and lose its Tcl/Tk datas/binaries.
+    run_command("pyinstaller --noconfirm uninstaller.spec")
 
     # 4. Build the Bootstrap Installer
     print("\nBuilding Bootstrap Installer (Setup-YTDownloader.exe)...")

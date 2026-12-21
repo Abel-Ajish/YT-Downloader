@@ -26,9 +26,10 @@ a = Analysis(
     datas=[
         (ctk_path, 'customtkinter'),
         ('updater.py', '.'),
+        ('dependency_manager.py', '.'),
         *tcltk_data,
     ],
-    hiddenimports=['requests', 'winshell', 'win32com.client'],
+    hiddenimports=['requests', 'winshell', 'win32com.client', 'dependency_manager'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

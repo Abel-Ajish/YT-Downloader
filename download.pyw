@@ -1,7 +1,12 @@
 import errno
 import random
 import customtkinter as ctk
-import yt_dlp
+try:
+    import yt_dlp
+except ImportError:
+    # Missing in a source run: startup dependency checks below offer a
+    # pip install and re-import, instead of crashing before any UI.
+    yt_dlp = None
 import os
 import subprocess
 import platform
@@ -26,7 +31,7 @@ from tkinter import filedialog, messagebox
 
 # Local imports
 from logger_config import setup_logging
-from dependency_manager import check_dependencies
+from dependency_manager import collect_report, install_missing, load_yt_dlp
 from settings_manager import SettingsManager
 from utils import sanitize_filename, extract_youtube_url, yt_dlp_js_opts
 from theme_manager import ThemeManager, auto_load_saved_theme
@@ -170,9 +175,110 @@ class MegaDownloader(ctk.CTk):
         self.after(50, self.url_entry.focus_set)
 
     def _initial_checks(self):
-        """Perform first-run checks."""
-        if not check_dependencies(self):
-            logger.warning("Dependencies check failed or user opted out.")
+        """Check dependencies off the UI thread, then prompt on it."""
+        threading.Thread(target=self._check_dependencies_bg, daemon=True).start()
+
+    def _check_dependencies_bg(self):
+        try:
+            report = collect_report()
+        except Exception:
+            logger.exception("Dependency check failed")
+            return
+        if self._ui_closed:
+            return
+        try:
+            self.after(0, lambda: self._handle_dependency_report(report))
+        except Exception:
+            pass  # window destroyed during shutdown
+
+    def _handle_dependency_report(self, report):
+        """Main-thread half of the startup dependency check."""
+        if self._ui_closed or report.all_ok:
+            return
+        python_status = report.get("python")
+        if python_status is not None and not python_status.installed:
+            self.status_label.configure(text="Python version too old - see dialog.", text_color="#c92a2a")
+            messagebox.showerror("Python Too Old",
+                                 f"{python_status.error}\n\nPlease install a newer Python and relaunch.",
+                                 parent=self)
+            self.download_btn.configure(state="disabled")
+            return
+
+        if report.critical_missing:
+            names = ", ".join(s.name for s in report.critical_missing)
+            if messagebox.askyesno("Missing Dependencies",
+                                   f"The following required components are missing: {names}.\n\n"
+                                   "Would you like to attempt an automated installation?",
+                                   parent=self):
+                self.status_label.configure(text="Installing missing dependencies...", text_color="#e8590c")
+                threading.Thread(target=self._install_dependencies_bg,
+                                 args=(report,), daemon=True).start()
+            else:
+                self.status_label.configure(text=f"Required components missing: {names}", text_color="#c92a2a")
+                messagebox.showerror("Missing Dependencies",
+                                     f"YT-Downloader cannot run without: {names}\n\n"
+                                     "Install them (e.g. `pip install -r requirements.txt`) and relaunch.",
+                                     parent=self)
+                self.download_btn.configure(state="disabled")
+            return
+
+        # Only optional deps (ffmpeg/ffprobe) missing: Safe Mode can proceed.
+        names = ", ".join(s.name for s in report.optional_missing)
+        if messagebox.askyesno("Missing Dependency",
+                               f"{names} is missing, which is required for high-quality video "
+                               "merging and audio conversion.\n\n"
+                               "Would you like to attempt an automated installation?",
+                               parent=self):
+            self.status_label.configure(text="Installing FFmpeg...", text_color="#e8590c")
+            threading.Thread(target=self._install_dependencies_bg,
+                             args=(report,), daemon=True).start()
+        else:
+            try:
+                self.compat_switch.select()  # Safe Mode: avoid ffmpeg postprocessors
+            except Exception:
+                pass
+            self.status_label.configure(
+                text="FFmpeg not found - running in Safe Mode (limited formats).",
+                text_color="#e8590c")
+            logger.warning("FFmpeg missing; user declined install, Safe Mode enabled.")
+
+    def _install_dependencies_bg(self, report):
+        global yt_dlp
+        try:
+            results = install_missing(report, log=lambda m: logger.info(m))
+        except Exception:
+            logger.exception("Dependency installation failed unexpectedly")
+            results = {}
+        if yt_dlp is None:
+            module = load_yt_dlp()
+            if module is not None:
+                yt_dlp = module
+        if self._ui_closed:
+            return
+        try:
+            self.after(0, lambda: self._dependency_install_done(results))
+        except Exception:
+            pass
+
+    def _dependency_install_done(self, results):
+        if self._ui_closed:
+            return
+        failed = [name for name, result in results.items() if not result.success]
+        if failed:
+            logger.warning("Dependency installation incomplete: %s", ", ".join(failed))
+            if yt_dlp is None:
+                self.status_label.configure(text="yt-dlp is still missing - downloads disabled.", text_color="#c92a2a")
+                self.download_btn.configure(state="disabled")
+                messagebox.showerror("Installation Failed",
+                                     "Could not install yt-dlp. Downloads are disabled.\n\n"
+                                     "Try: pip install -r requirements.txt",
+                                     parent=self)
+            else:
+                self.status_label.configure(text="Some dependencies failed to install - see logs.", text_color="#e8590c")
+            return
+        self.status_label.configure(text="Dependencies installed successfully.", text_color="#2b8a3e")
+        if yt_dlp is not None:
+            self.download_btn.configure(state="normal")
 
     def check_disk_space(self, path, required_bytes):
         """Check if sufficient disk space is available at the given path.
@@ -567,6 +673,9 @@ class MegaDownloader(ctk.CTk):
         self.preview_frame.pack_forget()
 
     def fetch_metadata(self, url):
+        if yt_dlp is None:
+            logger.warning("Metadata fetch skipped: yt_dlp is not installed.")
+            return
         try:
             ydl_opts = {
                 'quiet': True,
@@ -867,6 +976,11 @@ class MegaDownloader(ctk.CTk):
         url = request["url"]
         save_dir = request["save_dir"]
         retry_scheduled = False
+        if yt_dlp is None:
+            self.after(0, lambda: self.status_label.configure(
+                text="yt-dlp is not installed. Install dependencies and restart.", text_color="#c92a2a"))
+            self._finish_download_terminal_state()
+            return
         if not url:
             self.after(0, lambda: self.status_label.configure(text="Operation Cancelled: URL Entry box is empty!", text_color="#c92a2a"))
             self._finish_download_terminal_state()

@@ -1,7 +1,11 @@
 import argparse
 import os
 import sys
-import yt_dlp
+try:
+    import yt_dlp
+except ImportError:
+    # Handled by the dependency preflight in main() instead of crashing.
+    yt_dlp = None
 from utils import sanitize_filename, yt_dlp_js_opts
 
 
@@ -12,9 +16,34 @@ def main():
     p.add_argument('--audio', action='store_true', help='Download audio only')
     p.add_argument('--thumbnail', action='store_true', help='Download thumbnail only')
     p.add_argument('--retries', type=int, default=2, help='Number of attempts before failing')
+    p.add_argument('--install-deps', action='store_true',
+                   help='Install missing dependencies (yt-dlp via pip, FFmpeg via your package manager)')
 
     args = p.parse_args()
     args.retries = max(1, args.retries)
+
+    # --- Dependency preflight (yt-dlp is critical; FFmpeg only warns) ---
+    global yt_dlp
+    from dependency_manager import collect_report, ensure_headless_dependencies, load_yt_dlp
+    if yt_dlp is None and not args.install_deps:
+        print("yt-dlp is not installed. Install it with:\n"
+              "  pip install -r requirements.txt\n"
+              "or re-run with --install-deps to install automatically.")
+        sys.exit(2)
+    if yt_dlp is None or args.install_deps:
+        report = ensure_headless_dependencies(install=True)
+        if yt_dlp is None:
+            yt_dlp = load_yt_dlp()
+        if yt_dlp is None:
+            print("yt-dlp is still not importable after installation. "
+                  "Try: pip install -r requirements.txt")
+            sys.exit(2)
+    else:
+        report = collect_report()
+        ffmpeg = report.get("ffmpeg")
+        if ffmpeg is not None and not ffmpeg.installed:
+            print("Warning: FFmpeg not found - audio conversion/merging will "
+                  "fail; re-run with --install-deps to install it.")
 
     url = args.url
     out_dir = os.path.abspath(args.output_dir)

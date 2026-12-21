@@ -31,7 +31,7 @@ a = Analysis(
         ('updater.py', '.'),
         *tcltk_data,
     ],
-    hiddenimports=['yt_dlp'],
+    hiddenimports=['yt_dlp', 'dependency_manager'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
