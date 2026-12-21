@@ -1,5 +1,6 @@
 import re
 import os
+import shutil
 
 def sanitize_filename(name: str, replacement: str = "_", max_length: int = 200) -> str:
     """Return a filesystem-safe filename derived from `name`.
@@ -42,6 +43,80 @@ def sanitize_filename(name: str, replacement: str = "_", max_length: int = 200) 
         return "untitled"
 
     return name
+
+_YOUTUBE_URL_RE = re.compile(
+    r"\b(?:https?://)?(?:(?:www|m)\.)?(?:youtube\.com/(?:watch[^\s]*|shorts/|live/|embed/|playlist[^\s]*|v)[^\s]*|youtu\.be/[^\s]*)",
+    re.IGNORECASE,
+)
+
+
+def extract_youtube_url(text) -> str | None:
+    """Return the first YouTube URL found in *text*, or None.
+
+    Used by clipboard auto-detection so arbitrary copied text (chat
+    messages, docs, ...) yields just the link, normalized to https://.
+    """
+    if not text or not isinstance(text, str):
+        return None
+    match = _YOUTUBE_URL_RE.search(text.strip())
+    if not match:
+        return None
+    url = match.group(0)
+    scheme, separator, rest = url.partition("://")
+    if separator:
+        url = scheme.lower() + "://" + rest
+    else:
+        url = "https://" + url
+    # Validate the hostname is an allowed YouTube domain (prevents matches
+    # inside lookalike hosts such as notyoutu.be or notyoutube.com).
+    from urllib.parse import urlparse
+    parsed = urlparse(url)
+    hostname = parsed.hostname or ""
+    allowed_hostnames = {
+        "youtube.com", "m.youtube.com", "www.youtube.com", "youtu.be",
+    }
+    if hostname not in allowed_hostnames:
+        return None
+    return url.rstrip(".,)")  # punctuation often glued on in copied text
+
+
+def normalize_youtube_url(url) -> str:
+    """Canonicalize the scheme of a user-entered URL for validation/download.
+
+    Lowercases an http/https scheme (``HTTPS://`` -> ``https://``) without
+    touching host, path, or query (video IDs are case-sensitive), and adds
+    ``http://`` to schemeless input (``youtu.be/...``). Non-http(s)
+    schemes are returned unchanged so validation can reject them.
+    """
+    if not url or not isinstance(url, str):
+        return url
+    url = url.strip()
+    if not url:
+        return url
+    scheme, separator, rest = url.partition("://")
+    # Only a leading scheme counts: "://" later in a schemeless URL's
+    # path/query (before any /, ?, # there is no scheme) must not stop
+    # us from adding one.
+    if separator and not any(c in scheme for c in "/?#"):
+        if scheme.lower() in ("http", "https"):
+            return scheme.lower() + "://" + rest
+        return url
+    return "http://" + url
+
+
+def yt_dlp_js_opts() -> dict:
+    """yt-dlp options enabling its JS challenge solver when available.
+
+    Current YouTube extraction needs a JS runtime (node or deno) plus the
+    ejs solver components, otherwise media streams fail with HTTP 403.
+    Returns {} when no runtime is present so older setups keep working.
+    """
+    if shutil.which("deno"):
+        return {"js_runtimes": {"deno": {}}, "remote_components": ["ejs:github"]}
+    if shutil.which("node"):
+        return {"js_runtimes": {"node": {}}, "remote_components": ["ejs:github"]}
+    return {}
+
 
 def safe_join(base_dir: str, filename: str) -> str:
     """Join base_dir and filename ensuring the result is inside base_dir.

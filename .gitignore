@@ -25,6 +25,7 @@ var/
 
 # PyInstaller
 *.manifest
+build-assets/
 # *.spec  <-- Removed to allow build specs in repo
 
 # Installer temp files

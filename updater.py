@@ -124,11 +124,14 @@ def wait_for_pid_exit(pid: int, timeout: int = 60) -> None:
         # GetExitCodeProcess (STILL_ACTIVE == 259) instead.
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         STILL_ACTIVE = 259
-        ctypes.windll.kernel32.OpenProcess.restype = ctypes.c_void_p
-        ctypes.windll.kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_bool, ctypes.c_uint32]
-        ctypes.windll.kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        # use_last_error=True is REQUIRED for get_last_error() to work;
+        # ctypes.windll discards the OS error code after each call.
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_bool, ctypes.c_uint32]
+        kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
         while time.time() < deadline:
-            handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
             if not handle:
                 # ERROR_INVALID_PARAMETER (87): no such process -> exited.
                 if ctypes.get_last_error() == 87:
@@ -138,8 +141,8 @@ def wait_for_pid_exit(pid: int, timeout: int = 60) -> None:
                 time.sleep(1)
                 continue
             exit_code = ctypes.c_uint32(0)
-            ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
-            ctypes.windll.kernel32.CloseHandle(handle)
+            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+            kernel32.CloseHandle(handle)
             if not ok or exit_code.value != STILL_ACTIVE:
                 return
             time.sleep(1)

@@ -1,7 +1,12 @@
 import errno
 import random
 import customtkinter as ctk
-import yt_dlp
+try:
+    import yt_dlp
+except ImportError:
+    # Missing in a source run: startup dependency checks below offer a
+    # pip install and re-import, instead of crashing before any UI.
+    yt_dlp = None
 import os
 import subprocess
 import platform
@@ -13,7 +18,7 @@ import requests
 import tempfile
 import hashlib
 import sys
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import urlparse
 try:
     import idna
     HAS_IDNA = True
@@ -26,83 +31,40 @@ from tkinter import filedialog, messagebox
 
 # Local imports
 from logger_config import setup_logging
-from dependency_manager import check_dependencies
+from dependency_manager import collect_report, install_missing, load_yt_dlp
 from settings_manager import SettingsManager
-from utils import sanitize_filename
+from utils import sanitize_filename, extract_youtube_url, yt_dlp_js_opts, normalize_youtube_url
 from theme_manager import ThemeManager, auto_load_saved_theme
 
 # Initialize logging
 logger = setup_logging()
 
 
+class DownloadCancelledError(Exception):
+    """Raised by the progress hook when the user cancels a download."""
+
+
 def is_valid_youtube_url(url: str) -> bool:
-    """Validate YouTube URL with IDN (Internationalized Domain Name) support.
-
-    Args:
-        url: URL string to validate
-
-    Returns:
-        bool: True if valid YouTube URL, False otherwise
-    """
+    """Validate that *url* has an exact allow-listed YouTube hostname."""
     try:
         if not url or not isinstance(url, str):
             return False
-
         url = url.strip()
         if not url:
             return False
 
-        # Parse the URL
+        url = normalize_youtube_url(url)
+
         parsed = urlparse(url)
-
-        # Check if it's a valid URL scheme
-        if parsed.scheme not in ('http', 'https', ''):
+        if parsed.scheme not in ('http', 'https') or not parsed.hostname:
             return False
 
-        # Handle empty scheme (like "www.youtube.com/watch?v=...")
-        if not parsed.scheme:
-            if not parsed.netloc.startswith('www.youtube.com') and not parsed.netloc.startswith('youtu.be'):
-                return False
-            # Assume http for empty scheme
-            parsed = urlparse('http://' + url)
-        elif not parsed.netloc:
-            return False
-
-        # Handle IDN (Internationalized Domain Names)
-        hostname = parsed.hostname
-        if hostname:
-            try:
-                # Convert to ASCII if needed (IDN -> punycode)
-                if HAS_IDNA:
-                    ascii_hostname = idna.encode(hostname).decode('ascii')
-                else:
-                    # Fallback if idna is not available
-                    ascii_hostname = hostname
-
-                # Reconstruct netloc with potential port
-                if parsed.port:
-                    netloc = f"{ascii_hostname}:{parsed.port}"
-                else:
-                    netloc = ascii_hostname
-            except Exception:
-                # If IDN encoding fails, use as-is
-                netloc = parsed.netloc
+        if HAS_IDNA:
+            hostname = idna.encode(parsed.hostname).decode('ascii').lower()
         else:
-            netloc = parsed.netloc
+            hostname = parsed.hostname.lower()
 
-        # Reconstruct URL for validation
-        normalized_url = urlunparse((
-            parsed.scheme or 'http',
-            netloc,
-            parsed.path,
-            parsed.params,
-            parsed.query,
-            parsed.fragment
-        )).lower()
-
-        # Check if it's a YouTube URL
-        return normalized_url.startswith(('http://www.youtube.com/', 'https://www.youtube.com/',
-                                          'http://youtu.be/', 'https://youtu.be/'))
+        return hostname in {'youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be'}
     except Exception:
         return False
 
@@ -149,7 +111,7 @@ metrics = MetricsCollector()
 
 # Constants
 GITHUB_REPO = "Abel-Ajish/YT-Downloader"
-VERSION = "v1.1.0"
+VERSION = "v2.0.0"
 
 class MegaDownloader(ctk.CTk):
     def __init__(self):
@@ -192,21 +154,140 @@ class MegaDownloader(ctk.CTk):
         self.thumbnail_image = None
         self._pending_ui_events = set()
         self._ui_closed = False
+        self._cancel_event = threading.Event()
+        self._last_clipboard_url = ""
+        self._current_step = 1
+        self._download_in_progress = False
+        self._adv_expanded = False
 
         # --- UI LAYOUT ---
         self._build_ui()
         
         # --- BINDINGS ---
-        self.bind("<Control-s>", lambda e: self.trigger_download())
+        self.bind("<Control-s>", lambda e: not getattr(self, '_download_in_progress', False) and self.trigger_download())
         self.bind("<Control-o>", lambda e: self.choose_folder())
+        self.bind("<Escape>", lambda e: not getattr(self, '_download_in_progress', False) and self._set_step(1))
         
         # --- INITIAL CHECKS ---
         self.after(100, self._initial_checks)
+        self.after(2500, self._poll_clipboard)
+        self.after(50, self.url_entry.focus_set)
 
     def _initial_checks(self):
-        """Perform first-run checks."""
-        if not check_dependencies(self):
-            logger.warning("Dependencies check failed or user opted out.")
+        """Check dependencies off the UI thread, then prompt on it."""
+        threading.Thread(target=self._check_dependencies_bg, daemon=True).start()
+
+    def _check_dependencies_bg(self):
+        try:
+            report = collect_report()
+        except Exception:
+            logger.exception("Dependency check failed")
+            return
+        if self._ui_closed:
+            return
+        try:
+            self.after(0, lambda: self._handle_dependency_report(report))
+        except Exception:
+            pass  # window destroyed during shutdown
+
+    def _handle_dependency_report(self, report):
+        """Main-thread half of the startup dependency check."""
+        if self._ui_closed or report.all_ok:
+            return
+        python_status = report.get("python")
+        if python_status is not None and not python_status.installed:
+            self.status_label.configure(text="Python version too old - see dialog.", text_color="#c92a2a")
+            messagebox.showerror("Python Too Old",
+                                 f"{python_status.error}\n\nPlease install a newer Python and relaunch.",
+                                 parent=self)
+            self.download_btn.configure(state="disabled")
+            return
+
+        if report.critical_missing:
+            names = ", ".join(s.name for s in report.critical_missing)
+            if messagebox.askyesno("Missing Dependencies",
+                                   f"The following required components are missing: {names}.\n\n"
+                                   "Would you like to attempt an automated installation?",
+                                   parent=self):
+                self.status_label.configure(text="Installing missing dependencies...", text_color="#e8590c")
+                threading.Thread(target=self._install_dependencies_bg,
+                                 args=(report,), daemon=True).start()
+            else:
+                self.status_label.configure(text=f"Required components missing: {names}", text_color="#c92a2a")
+                messagebox.showerror("Missing Dependencies",
+                                     f"YT-Downloader cannot run without: {names}\n\n"
+                                     "Install them (e.g. `pip install -r requirements.txt`) and relaunch.",
+                                     parent=self)
+                self.download_btn.configure(state="disabled")
+            return
+
+        # Only optional deps (ffmpeg/ffprobe) missing: Safe Mode can proceed.
+        names = ", ".join(s.name for s in report.optional_missing)
+        if messagebox.askyesno("Missing Dependency",
+                               f"{names} is missing, which is required for high-quality video "
+                               "merging and audio conversion.\n\n"
+                               "Would you like to attempt an automated installation?",
+                               parent=self):
+            self.status_label.configure(text="Installing FFmpeg...", text_color="#e8590c")
+            threading.Thread(target=self._install_dependencies_bg,
+                             args=(report,), daemon=True).start()
+        else:
+            try:
+                self.compat_switch.select()  # Safe Mode: avoid ffmpeg postprocessors
+            except Exception:
+                pass
+            self.status_label.configure(
+                text="FFmpeg not found - running in Safe Mode (limited formats).",
+                text_color="#e8590c")
+            logger.warning("FFmpeg missing; user declined install, Safe Mode enabled.")
+
+    def _install_dependencies_bg(self, report):
+        global yt_dlp
+        try:
+            results = install_missing(report, log=lambda m: logger.info(m))
+        except Exception:
+            logger.exception("Dependency installation failed unexpectedly")
+            results = {}
+        if yt_dlp is None:
+            module = load_yt_dlp()
+            if module is not None:
+                yt_dlp = module
+        if self._ui_closed:
+            return
+        try:
+            self.after(0, lambda: self._dependency_install_done(results))
+        except Exception:
+            pass
+
+    def _dependency_install_done(self, results):
+        if self._ui_closed:
+            return
+        failed = [name for name, result in results.items() if not result.success]
+        if failed:
+            logger.warning("Dependency installation incomplete: %s", ", ".join(failed))
+            if any(name in ("ffmpeg", "ffprobe") for name in failed):
+                # Same Safe Mode fallback as declining the FFmpeg install,
+                # regardless of the yt-dlp branch below.
+                try:
+                    self.compat_switch.select()
+                except Exception:
+                    pass
+            if yt_dlp is None:
+                self.status_label.configure(text="yt-dlp is still missing - downloads disabled.", text_color="#c92a2a")
+                self.download_btn.configure(state="disabled")
+                messagebox.showerror("Installation Failed",
+                                     "Could not install yt-dlp. Downloads are disabled.\n\n"
+                                     "Try: pip install -r requirements.txt",
+                                     parent=self)
+            else:
+                if any(name in ("ffmpeg", "ffprobe") for name in failed):
+                    self.status_label.configure(text="FFmpeg install failed - Safe Mode enabled. See logs.", text_color="#e8590c")
+                else:
+                    self.status_label.configure(text="Some dependencies failed to install - see logs.", text_color="#e8590c")
+            return
+        self.status_label.configure(text="Dependencies installed successfully.", text_color="#2b8a3e")
+        if yt_dlp is not None:
+            self.download_btn.configure(state="normal")
 
     def check_disk_space(self, path, required_bytes):
         """Check if sufficient disk space is available at the given path.
@@ -236,7 +317,7 @@ class MegaDownloader(ctk.CTk):
         self.header_frame = ctk.CTkFrame(self.main_container, fg_color="transparent")
         self.header_frame.pack(pady=(10, 2), fill="x", padx=40)
 
-        self.title_lbl = ctk.CTkLabel(self.header_frame, text="Youtube Audio/Video Downloader", font=("Arial", 18, "bold"))
+        self.title_lbl = ctk.CTkLabel(self.header_frame, text="Youtube Audio/Video Downloader", font=("Arial", 21, "bold"))
         self.title_lbl.pack(side="left")
 
         # Theme controls: light/dark switch + palette picker
@@ -261,14 +342,25 @@ class MegaDownloader(ctk.CTk):
         self.update_btn = ctk.CTkButton(self.top_info_frame, text="Check for Updates", width=120, height=24, font=("Arial", 10, "bold"), command=self.check_updates)
         self.update_btn.pack(side="right")
 
+        self.step_frame = ctk.CTkFrame(self.main_container, fg_color="transparent")
+        self.step_frame.pack(pady=(2, 6))
+        self._step_pills = []
+        for _txt in ("1    Paste a link", "2    Choose options", "3    Download"):
+            _pill = ctk.CTkLabel(self.step_frame, text=_txt, font=("Arial", 11, "bold"),
+                                 corner_radius=12, fg_color=("gray85", "gray25"),
+                                 text_color=("gray45", "gray65"), padx=14, pady=5)
+            _pill.pack(side="left", padx=4)
+            self._step_pills.append(_pill)
+
         # 1. URL Input Section
         self.url_label = ctk.CTkLabel(self.main_container, text="YouTube URL Link:", font=("Arial", 11, "bold"))
         self.url_label.pack(anchor="w", padx=40, pady=(5, 0))
         
-        self.url_entry = ctk.CTkEntry(self.main_container, placeholder_text="https://www.youtube.com/watch?v=...", height=28)
+        self.url_entry = ctk.CTkEntry(self.main_container, placeholder_text="https://www.youtube.com/watch?v=...", height=40, font=("Arial", 13), corner_radius=8)
         self.url_entry.pack(pady=2, padx=40, fill="x")
         self.url_entry.bind("<KeyRelease>", self.on_url_change)
         self.url_entry.bind("<<Paste>>", lambda e: self.after(10, self.on_url_change))
+        self.url_entry.bind("<Return>", lambda e: self._go_to_step2())
 
         # 1.5 Metadata Preview Section
         self.preview_frame = ctk.CTkFrame(self.main_container, fg_color="transparent", height=60)
@@ -304,20 +396,29 @@ class MegaDownloader(ctk.CTk):
         self.loc_btn = ctk.CTkButton(self.loc_frame, text="Change", width=90, height=28, command=self.choose_folder)
         self.loc_btn.pack(side="right")
 
+        self.nav_frame = ctk.CTkFrame(self.main_container, fg_color="transparent")
+        self.nav_frame.pack(pady=(4, 2), padx=40, fill="x")
+
+        self.continue_btn = ctk.CTkButton(self.nav_frame, text="Continue to options \u2192", height=44, font=("Arial", 13, "bold"), corner_radius=8, command=self._go_to_step2)
+        self.continue_btn.pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+        self.back_btn = ctk.CTkButton(self.nav_frame, text="\u2190 Back to link", height=44, width=160, corner_radius=8, fg_color=("gray85", "gray25"), text_color=("black", "white"), command=lambda: self._set_step(1))
+        # Hidden until step 2 (managed by _set_step)
+
         # 3. Features & Settings Dashboard
-        self.settings_frame = ctk.CTkFrame(self.main_container)
+        self.settings_frame = ctk.CTkFrame(self.main_container, fg_color=("gray90", "gray18"), corner_radius=12, border_width=1, border_color=("gray76", "gray30"))
         self.settings_frame.pack(pady=5, padx=40, fill="x")
 
         self.left_frame = ctk.CTkFrame(self.settings_frame, fg_color="transparent")
         self.left_frame.pack(side="left", fill="both", expand=True, padx=10, pady=10)
 
-        self.type_label = ctk.CTkLabel(self.left_frame, text="Output Type:", font=("Arial", 10, "bold"))
+        self.type_label = ctk.CTkLabel(self.left_frame, text="Output Type:", font=("Arial", 11, "bold"))
         self.type_label.pack(anchor="w")
         self.type_menu = ctk.CTkOptionMenu(self.left_frame, values=["Video (.MP4/.MKV)", "Audio Only (.MP3/.M4A)", "Thumbnail Only (.JPG)"], command=self.toggle_type, height=26)
         self.type_menu.set(self.settings_mgr.get("last_type"))
         self.type_menu.pack(fill="x", pady=(0, 10))
 
-        self.quality_label = ctk.CTkLabel(self.left_frame, text="Quality:", font=("Arial", 10, "bold"))
+        self.quality_label = ctk.CTkLabel(self.left_frame, text="Quality:", font=("Arial", 11, "bold"))
         self.quality_label.pack(anchor="w")
         self.quality_menu = ctk.CTkOptionMenu(self.left_frame, values=["Best Available", "1080p (FHD)", "720p (HD)", "480p", "360p"], height=26)
         self.quality_menu.set(self.settings_mgr.get("last_quality"))
@@ -339,7 +440,7 @@ class MegaDownloader(ctk.CTk):
         self.adv_toggle_btn = ctk.CTkButton(self.adv_header, text="▶ Show Advanced Settings", width=200, height=24, font=("Arial", 10, "bold"), fg_color=("gray85", "gray25"), text_color=("black", "white"), hover_color=("gray75", "gray35"), border_width=1, command=self.toggle_advanced)
         self.adv_toggle_btn.pack(anchor="center")
 
-        self.adv_frame = ctk.CTkFrame(self.main_container)
+        self.adv_frame = ctk.CTkFrame(self.main_container, fg_color=("gray90", "gray18"), corner_radius=12, border_width=1, border_color=("gray76", "gray30"))
         # self.adv_frame is NOT packed by default
         
         self.adv_content = ctk.CTkFrame(self.adv_frame, fg_color="transparent")
@@ -384,6 +485,13 @@ class MegaDownloader(ctk.CTk):
             self.telemetry_switch.deselect()
         self.telemetry_switch.pack(anchor="w", pady=(6, 0))
 
+        self.clipboard_switch = ctk.CTkSwitch(self.adv_right, text="Auto-detect copied link", font=("Arial", 9))
+        if self.settings_mgr.get("auto_clipboard_detect", True):
+            self.clipboard_switch.select()
+        else:
+            self.clipboard_switch.deselect()
+        self.clipboard_switch.pack(anchor="w", pady=(2, 0))
+
         # 4. Progress Statistics Tracking Panel
         self.stats_frame = ctk.CTkFrame(self.main_container, height=40, fg_color="transparent")
         self.stats_frame.pack(fill="x", padx=40, pady=2)
@@ -398,11 +506,15 @@ class MegaDownloader(ctk.CTk):
         # Use theme-aware colors for the primary download button
         btn_fg = ctk.ThemeManager.theme.get("CTkButton", {}).get("fg_color", ["#2b8a3e"])[0]
         btn_hover = ctk.ThemeManager.theme.get("CTkButton", {}).get("hover_color", ["#237032"])[0]
-        self.download_btn = ctk.CTkButton(self.main_container, text="⚡ EXECUTE DOWNLOAD TASK", font=("Arial", 14, "bold"), height=45,
+        self.download_btn = ctk.CTkButton(self.main_container, text="⚡ EXECUTE DOWNLOAD TASK", font=("Arial", 14, "bold"), height=48, corner_radius=10,
                                           fg_color=btn_fg, hover_color=btn_hover, command=self.trigger_download)
         self.download_btn.pack(pady=2, padx=40, fill="x")
 
-        self.progress_bar = ctk.CTkProgressBar(self.main_container, height=12)
+        self.cancel_btn = ctk.CTkButton(self.main_container, text="\u2716 Cancel Download", height=38, font=("Arial", 12, "bold"), corner_radius=8, fg_color="#c92a2a", hover_color="#a61e1e", command=self.cancel_download)
+        self.cancel_btn.pack(pady=2, padx=40, fill="x")
+        self.cancel_btn.pack_forget()
+
+        self.progress_bar = ctk.CTkProgressBar(self.main_container, height=16, corner_radius=8)
         self.progress_bar.pack(pady=5, padx=40, fill="x")
         self.progress_bar.set(0)
 
@@ -412,6 +524,137 @@ class MegaDownloader(ctk.CTk):
         # 5.5 Download History Button
         self.history_btn = ctk.CTkButton(self.main_container, text="📜 View Download History", height=28, fg_color=("gray85", "gray25"), text_color=("black", "white"), hover_color=("gray75", "gray35"), border_width=1, command=self.show_history, font=("Arial", 10))
         self.history_btn.pack(pady=(0, 10))
+
+        self._set_step(1)
+
+    def _set_step(self, step):
+        """Step wizard: 1 = link, 2 = options, 3 = downloading."""
+        if getattr(self, "_download_in_progress", False) and step != 3:
+            return
+        self._current_step = step
+        for _i, _pill in enumerate(self._step_pills, start=1):
+            if _i == step:
+                _pill.configure(fg_color=("gray20", "gray85"), text_color=("white", "black"))
+            elif _i < step:
+                _pill.configure(fg_color=("gray70", "gray35"), text_color=("black", "white"))
+            else:
+                _pill.configure(fg_color=("gray85", "gray25"), text_color=("gray45", "gray65"))
+        if self.state() != 'zoomed':
+            try:
+                _parts = self.geometry().split('+')
+                _w = self.winfo_width() or 900
+                _x = _parts[1] if len(_parts) > 1 else 100
+                _y = _parts[2] if len(_parts) > 2 else 100
+                self.geometry(f"{_w}x{560 if step == 1 else 780}+{_x}+{_y}")
+            except Exception:
+                pass
+        if step == 1:
+            for w in (self.settings_frame, self.adv_header, self.adv_frame,
+                      self.stats_frame, self.download_btn, self.progress_bar,
+                      self.cancel_btn):
+                w.pack_forget()
+            self.back_btn.pack_forget()
+            self.continue_btn.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        else:
+            self.settings_frame.pack(pady=5, padx=40, fill="x", after=self.loc_frame)
+            self.adv_header.pack(pady=5, padx=40, fill="x", after=self.settings_frame)
+            if self._adv_expanded:
+                self.adv_frame.pack(pady=5, padx=40, fill="x", after=self.adv_header)
+                _after = self.adv_frame
+            else:
+                _after = self.adv_header
+            self.download_btn.pack(pady=2, padx=40, fill="x", after=_after)
+            self.continue_btn.pack_forget()
+            self.back_btn.pack(side="right", padx=(6, 0))
+        if step == 1:
+            self.url_entry.focus_set()
+        elif step == 2:
+            try:
+                self.type_menu.focus_set()
+            except Exception:
+                pass
+
+    def _go_to_step2(self):
+        """Validate the pasted link, then advance to the options step."""
+        url = self.url_entry.get().strip()
+        if not is_valid_youtube_url(url):
+            self.status_label.configure(
+                text="Paste a valid YouTube link first (watch / shorts / playlist).",
+                text_color="#c92a2a")
+            self.url_entry.focus_set()
+            return
+        self.on_url_change()  # ensure metadata fetch is running
+        self._set_step(2)
+
+    def _show_download_widgets(self):
+        """Step 3: reveal progress/stats/cancel while downloading."""
+        self._set_step(3)
+        self.stats_frame.pack(fill="x", padx=40, pady=2, after=self.download_btn)
+        self.progress_bar.pack(pady=5, padx=40, fill="x", after=self.stats_frame)
+        self.cancel_btn.pack(pady=2, padx=40, fill="x", after=self.progress_bar)
+
+
+    def cancel_download(self):
+        self._cancel_event.set()
+        self.status_label.configure(text="Cancelling\u2026", text_color="#e8590c")
+
+    def _cancel_if_requested(self):
+        """Update the UI once if cancellation was requested and return True."""
+        if self._cancel_event.is_set():
+            if not self._ui_closed:
+                try:
+                    self.after(0, lambda: self.status_label.configure(text="Download cancelled.", text_color="#e8590c"))
+                except Exception:
+                    pass  # widget destroyed during shutdown; still cancelled
+            return True
+        return False
+
+    def _finish_download_terminal_state(self):
+        """Restore controls and clear the busy flag after no worker remains."""
+        self.after(0, lambda: self.speed_lbl.configure(text="Speed: --"))
+        self.after(0, lambda: self.eta_lbl.configure(text="Time Left: --"))
+        self.after(0, lambda: self.download_btn.configure(state="normal"))
+        self.after(0, lambda: self.cancel_btn.pack_forget())
+        self._download_in_progress = False
+        self.save_current_settings()
+
+    def _dispatch_retry(self, retry_with_fallback, attempt, request):
+        """Dispatch a queued retry only if cancellation is not active."""
+        if self._cancel_event.is_set():
+            self._cancel_if_requested()
+            self._finish_download_terminal_state()
+            return
+        threading.Thread(
+            target=self.run_download,
+            kwargs={'retry_with_fallback': retry_with_fallback, 'attempt': attempt, 'request': request},
+            daemon=True,
+        ).start()
+
+    def _poll_clipboard(self):
+        """Auto-detect a copied YouTube link and fill the URL field."""
+        if self._ui_closed:
+            return
+        self.after(2500, self._poll_clipboard)
+        if getattr(self, "_download_in_progress", False) or self._current_step != 1:
+            return
+        try:
+            if self.clipboard_switch.get() != 1:
+                return
+            text = self.clipboard_get()
+        except Exception:
+            return
+        url = extract_youtube_url(text)
+        if not url or url == self._last_clipboard_url:
+            return
+        self._last_clipboard_url = url
+        if url == self.url_entry.get().strip():
+            return
+        self.url_entry.delete(0, "end")
+        self.url_entry.insert(0, url)
+        self.on_url_change()
+        self.status_label.configure(
+            text="Link detected from clipboard \u2014 review, then Continue",
+            text_color="#1c7ed6")
 
     def on_url_change(self, event=None):
         url = self.url_entry.get().strip()
@@ -444,12 +687,16 @@ class MegaDownloader(ctk.CTk):
         self.preview_frame.pack_forget()
 
     def fetch_metadata(self, url):
+        if yt_dlp is None:
+            logger.warning("Metadata fetch skipped: yt_dlp is not installed.")
+            return
         try:
             ydl_opts = {
                 'quiet': True,
                 'no_warnings': True,
                 'extract_flat': True,
                 'skip_download': True,
+                **yt_dlp_js_opts(),
             }
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(url, download=False)
@@ -485,10 +732,16 @@ class MegaDownloader(ctk.CTk):
                 
         except yt_dlp.utils.DownloadError as de:
             logger.error(f"Metadata extraction error: {de}")
-            self.after(0, lambda: self.preview_frame.pack_forget())
+            try:
+                self.after(0, lambda: self.preview_frame.pack_forget())
+            except Exception:
+                pass  # window may already be destroyed during shutdown
         except Exception as e:
             logger.error(f"General metadata error: {e}")
-            self.after(0, lambda: self.preview_frame.pack_forget())
+            try:
+                self.after(0, lambda: self.preview_frame.pack_forget())
+            except Exception:
+                pass  # window may already be destroyed during shutdown
 
     def update_preview(self, title, duration, pil_image):
         self.video_title_lbl.configure(text=title)
@@ -517,7 +770,15 @@ class MegaDownloader(ctk.CTk):
         label = ctk.CTkLabel(history_window, text="Recent Downloads", font=("Arial", 16, "bold"))
         label.pack(pady=10)
 
-        scroll_frame = ctk.CTkScrollableFrame(history_window, width=450, height=300)
+        # Explicit colors: the theme's CTkScrollbar fg_color is "transparent",
+        # which Tk's canvas rejects ('unknown color name "transparent"') when
+        # CTkScrollableFrame builds its internal scrollbar.
+        scroll_frame = ctk.CTkScrollableFrame(
+            history_window, width=450, height=300,
+            fg_color=("gray95", "gray17"),
+            scrollbar_fg_color=("gray95", "gray17"),
+            scrollbar_button_color=("gray60", "gray41"),
+            scrollbar_button_hover_color=("gray45", "gray53"))
         scroll_frame.pack(padx=20, pady=10, fill="both", expand=True)
 
         if not history:
@@ -548,12 +809,12 @@ class MegaDownloader(ctk.CTk):
             self.settings_mgr.save_settings({"download_history": []})
             messagebox.showinfo("Success", "Download history has been cleared.")
 
-    def save_to_history(self, title):
+    def save_to_history(self, title, url=None):
         history = self.settings_mgr.get("download_history", [])
         history.append({
             "title": title,
             "date": time.strftime("%Y-%m-%d %H:%M"),
-            "url": self.url_entry.get()
+            "url": url if url else self.url_entry.get()
         })
         # Keep only last 50 items
         if len(history) > 50:
@@ -562,10 +823,12 @@ class MegaDownloader(ctk.CTk):
 
     def toggle_advanced(self):
         if self.adv_frame.winfo_viewable():
+            self._adv_expanded = False
             self.adv_frame.pack_forget()
             self.adv_toggle_btn.configure(text="▶ Show Advanced Settings")
         else:
             # Insert after the header button
+            self._adv_expanded = True
             self.adv_frame.pack(pady=5, padx=40, fill="x", after=self.adv_header)
             self.adv_toggle_btn.configure(text="▼ Hide Advanced Settings")
 
@@ -638,6 +901,8 @@ class MegaDownloader(ctk.CTk):
         self.save_current_settings()
 
     def yt_dlp_hook(self, d):
+        if self._cancel_event.is_set():
+            raise DownloadCancelledError("Download cancelled by user")
         if d['status'] == 'downloading':
             try:
                 total = d.get('total_bytes') or d.get('total_bytes_estimate') or 0
@@ -675,7 +940,7 @@ class MegaDownloader(ctk.CTk):
         """Snapshot per-request UI values (main thread) once, so retries
         replay the original request instead of rereading mutable widgets."""
         return {
-            "url": self.url_entry.get().strip(),
+            "url": normalize_youtube_url(self.url_entry.get().strip()),
             "media_type": self.type_menu.get(),
             "quality": self.quality_menu.get(),
             "codec": self.codec_menu.get(),
@@ -687,6 +952,31 @@ class MegaDownloader(ctk.CTk):
         }
 
     def trigger_download(self):
+        if self._current_step == 1:
+            self._go_to_step2()
+            return
+        # --- Active-job guard: reject new start before clearing previous job ---
+        if self._download_in_progress:
+            self.status_label.configure(
+                text="A download is already in progress. Wait for it to complete or cancel it first.",
+                text_color="#c92a2a")
+            return
+        # --- Preflight checks (URL validity + disk space) before showing UI ---
+        url = self.url_entry.get().strip()
+        if not url:
+            self.after(0, lambda: self.status_label.configure(text="URL Entry box is empty!", text_color="#c92a2a"))
+            return
+        if not is_valid_youtube_url(url):
+            self.after(0, lambda: self.status_label.configure(text="Paste a valid YouTube link first (watch / shorts / playlist).", text_color="#c92a2a"))
+            self.url_entry.focus_set()
+            return
+        if not self.check_disk_space(self.save_dir, 500*1024*1024):  # 500MB minimum
+            self.after(0, lambda: self.status_label.configure(text="Not enough disk space. Free at least 500 MB.", text_color="#c92a2a"))
+            return
+        # --- All preflight passed: clear event, show widgets, dispatch worker ---
+        self._download_in_progress = True
+        self._cancel_event.clear()
+        self._show_download_widgets()
         # Capture on main thread, then dispatch to a runtime thread.
         request = self._capture_download_request()
         threading.Thread(target=self.run_download, kwargs={'request': request}, daemon=True).start()
@@ -694,10 +984,21 @@ class MegaDownloader(ctk.CTk):
     def run_download(self, retry_with_fallback=False, attempt=1, request=None):
         if request is None:
             request = self._capture_download_request()
-        url = request["url"]
+        if self._cancel_event.is_set():
+            self._cancel_if_requested()
+            self._finish_download_terminal_state()
+            return
+        url = normalize_youtube_url(request["url"])
         save_dir = request["save_dir"]
+        retry_scheduled = False
+        if yt_dlp is None:
+            self.after(0, lambda: self.status_label.configure(
+                text="yt-dlp is not installed. Install dependencies and restart.", text_color="#c92a2a"))
+            self._finish_download_terminal_state()
+            return
         if not url:
             self.after(0, lambda: self.status_label.configure(text="Operation Cancelled: URL Entry box is empty!", text_color="#c92a2a"))
+            self._finish_download_terminal_state()
             return
 
         # Check disk space before starting download
@@ -705,10 +1006,10 @@ class MegaDownloader(ctk.CTk):
             self.after(0, lambda: self.status_label.configure(text="Insufficient disk space. Please free up space and try again.", text_color="#c92a2a"))
             self.after(0, lambda: messagebox.showwarning("Insufficient Disk Space",
                 "Please ensure you have at least 500MB of free space available for downloads."))
+            self._finish_download_terminal_state()
             return
 
         self.after(0, lambda: self.download_btn.configure(state="disabled"))
-        retry_scheduled = False
         
         retry_limit = self.settings_mgr.get('download_retry_count', 2)
         if retry_with_fallback:
@@ -732,6 +1033,7 @@ class MegaDownloader(ctk.CTk):
             'noplaylist': not get_playlist,
             'logger': logger,
             'ignoreerrors': True, # Don't crash on individual playlist item errors
+            **yt_dlp_js_opts(),
         }
 
         # Subtitle Embedder Processing Engine
@@ -803,13 +1105,18 @@ class MegaDownloader(ctk.CTk):
                     raise ValueError("Invalid URL format. Please provide a valid YouTube link.")
 
                 info = ydl.extract_info(url, download=True)
-                
+
+                if self._cancel_if_requested():
+                    return
+
                 if info is None:
                     raise yt_dlp.utils.DownloadError("Failed to extract video information.")
 
                 if 'entries' in info:
+                    if self._cancel_if_requested():
+                        return
                     self.after(0, lambda: self.status_label.configure(text="Playlist Download Successful!", text_color="#2b8a3e"))
-                    self.save_to_history(info.get('title', f"Playlist: {url[:20]}..."))
+                    self.save_to_history(info.get('title', f"Playlist: {url[:20]}..."), url=url)
                     self.perform_post_action(save_dir, action=request["post_action"])
                 else:
                     original_title = info.get('title', 'Unknown')
@@ -832,7 +1139,8 @@ class MegaDownloader(ctk.CTk):
                                 break
                         if not found:
                             # Try fuzzy search in the directory - only recent files (last 5 seconds) to avoid collision
-                            import time
+                            # NOTE: do not `import time` here - a local import makes
+                            # `time` local to run_download and breaks time.time() above.
                             now = time.time()
                             possible_files = []
                             for f in os.listdir(save_dir):
@@ -866,25 +1174,31 @@ class MegaDownloader(ctk.CTk):
                         if possible_files:
                             file_path = os.path.join(save_dir, possible_files[0])
                         else:
-                            raise FileNotFoundError(f"Could not locate the downloaded file: {os.path.basename(file_path)}")
+                            raise FileNotFoundError(f"The download produced no file ({os.path.basename(file_path)}). This usually means a network or format restriction (e.g. YouTube HTTP 403) - check your connection and try a different quality.")
                     # Verify file integrity (basic check: non-zero size)
                     try:
                         size = os.path.getsize(file_path)
                         if size == 0:
                             raise IOError("Downloaded file has zero size")
                     except Exception as fexc:
+                        if self._cancel_if_requested():
+                            return
                         logger.warning(f"Download verification failed for {file_path}: {fexc}")
                         raise
 
                     # Success
+                    if self._cancel_if_requested():
+                        return
                     self.after(0, lambda: self.status_label.configure(text="Finished! Task Complete.", text_color="#2b8a3e"))
                     # Use the original (unsanitized) title in history for readability
-                    self.save_to_history(original_title)
+                    self.save_to_history(original_title, url=url)
                     self.perform_post_action(file_path, action=request["post_action"])
                     # Record successful download attempt
                     metrics.record_download_attempt(True)
                     
         except yt_dlp.utils.DownloadError as de:
+            if self._cancel_if_requested():
+                return
             # Handle specific download errors with user guidance
             error_msg = str(de)
             if "HTTP Error 429" in error_msg:
@@ -908,14 +1222,18 @@ class MegaDownloader(ctk.CTk):
 
             # If we haven't exhausted attempts, retry. Apply fallback on next attempt if not already using it.
             if attempt < retry_limit:
+                if self._cancel_if_requested():
+                    return
                 logger.info(f"Retrying download (attempt {attempt + 1}/{retry_limit})...")
                 # Schedule next attempt in a short delay to avoid tight loops
                 next_fallback = retry_with_fallback or (attempt + 1 > 1)
                 retry_scheduled = True
-                self.after(500, lambda fb=next_fallback, att=attempt + 1, req=request: threading.Thread(target=self.run_download, kwargs={'retry_with_fallback': fb, 'attempt': att, 'request': req}, daemon=True).start())
+                self.after(500, lambda fb=next_fallback, att=attempt + 1, req=request: self._dispatch_retry(fb, att, req))
                 return
 
         except requests.exceptions.RequestException as re:
+            if self._cancel_if_requested():
+                return
             # Handle network-specific errors
             if isinstance(re, requests.exceptions.Timeout):
                 user_msg = "Network timeout. Please check your connection and try again."
@@ -942,14 +1260,18 @@ class MegaDownloader(ctk.CTk):
 
             # If we haven't exhausted attempts, retry. Apply fallback on next attempt if not already using it.
             if attempt < retry_limit:
+                if self._cancel_if_requested():
+                    return
                 logger.info(f"Retrying download (attempt {attempt + 1}/{retry_limit})...")
                 # Schedule next attempt in a short delay to avoid tight loops
                 next_fallback = retry_with_fallback or (attempt + 1 > 1)
                 retry_scheduled = True
-                self.after(500, lambda fb=next_fallback, att=attempt + 1, req=request: threading.Thread(target=self.run_download, kwargs={'retry_with_fallback': fb, 'attempt': att, 'request': req}, daemon=True).start())
+                self.after(500, lambda fb=next_fallback, att=attempt + 1, req=request: self._dispatch_retry(fb, att, req))
                 return
 
         except OSError as ose:
+            if self._cancel_if_requested():
+                return
             # Handle file system errors
             if ose.errno == errno.ENOSPC:
                 user_msg = "Insufficient disk space. Please free up space and try again."
@@ -967,6 +1289,8 @@ class MegaDownloader(ctk.CTk):
             metrics.record_download_attempt(False)
 
         except ValueError as ve:
+            if self._cancel_if_requested():
+                return
             # Handle value errors (invalid input, etc.)
             user_msg = f"Invalid input: {str(ve)}"
 
@@ -978,14 +1302,18 @@ class MegaDownloader(ctk.CTk):
 
             # If we haven't exhausted attempts, retry. Apply fallback on next attempt if not already using it.
             if attempt < retry_limit:
+                if self._cancel_if_requested():
+                    return
                 logger.info(f"Retrying download (attempt {attempt + 1}/{retry_limit})...")
                 # Schedule next attempt in a short delay to avoid tight loops
                 next_fallback = retry_with_fallback or (attempt + 1 > 1)
                 retry_scheduled = True
-                self.after(500, lambda fb=next_fallback, att=attempt + 1, req=request: threading.Thread(target=self.run_download, kwargs={'retry_with_fallback': fb, 'attempt': att, 'request': req}, daemon=True).start())
+                self.after(500, lambda fb=next_fallback, att=attempt + 1, req=request: self._dispatch_retry(fb, att, req))
                 return
 
         except Exception as e:
+            if self._cancel_if_requested():
+                return
             # Handle any other unexpected exceptions
             logger.error(f"Unexpected error: {str(e)}")
             logger.error(traceback.format_exc())
@@ -996,20 +1324,19 @@ class MegaDownloader(ctk.CTk):
 
             # If we haven't exhausted attempts, retry. Apply fallback on next attempt if not already using it.
             if attempt < retry_limit:
+                if self._cancel_if_requested():
+                    return
                 logger.info(f"Retrying download (attempt {attempt + 1}/{retry_limit})...")
                 # Schedule next attempt in a short delay to avoid tight loops
                 next_fallback = retry_with_fallback or (attempt + 1 > 1)
                 retry_scheduled = True
-                self.after(500, lambda fb=next_fallback, att=attempt + 1, req=request: threading.Thread(target=self.run_download, kwargs={'retry_with_fallback': fb, 'attempt': att, 'request': req}, daemon=True).start())
+                self.after(500, lambda fb=next_fallback, att=attempt + 1, req=request: self._dispatch_retry(fb, att, req))
                 return
 
         # Exhausted retries: final cleanup handled in finally block
         finally:
             if not retry_scheduled:
-                self.after(0, lambda: self.speed_lbl.configure(text="Speed: --"))
-                self.after(0, lambda: self.eta_lbl.configure(text="Time Left: --"))
-                self.after(0, lambda: self.download_btn.configure(state="normal"))
-                self.save_current_settings()
+                self._finish_download_terminal_state()
 
     def open_media(self, path, is_folder=False):
         try:
@@ -1033,6 +1360,8 @@ class MegaDownloader(ctk.CTk):
             messagebox.showerror("Error", f"Could not open the {'folder' if is_folder else 'file'}.\n{str(e)}")
 
     def perform_post_action(self, file_path, action=None):
+        if self._cancel_event.is_set():
+            return
         if action is None:
             action = self.post_action_menu.get()
         if action == "Open File":
@@ -1360,6 +1689,10 @@ class MegaDownloader(ctk.CTk):
             settings["telemetry_opt_in"] = self.telemetry_switch.get() == 1
         except Exception:
             settings["telemetry_opt_in"] = self.settings_mgr.get("telemetry_opt_in", False)
+        try:
+            settings["auto_clipboard_detect"] = self.clipboard_switch.get() == 1
+        except Exception:
+            settings["auto_clipboard_detect"] = self.settings_mgr.get("auto_clipboard_detect", True)
         self.settings_mgr.save_settings(settings)
 
     def _show_metrics(self):

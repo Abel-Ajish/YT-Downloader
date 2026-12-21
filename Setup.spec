@@ -1,20 +1,41 @@
 # -*- mode: python ; coding: utf-8 -*-
 import os
+import sys
+
+project_root = os.path.dirname(os.path.abspath(SPEC))
+for _asset_dir in ('_tcl_data', '_tk_data'):
+    _asset_path = os.path.join(project_root, 'build-assets', _asset_dir)
+    if not os.path.isdir(_asset_path) or not os.listdir(_asset_path):
+        raise SystemExit("Missing Tcl/Tk build assets. Run: python scripts/prepare_build_assets.py")
+
 import customtkinter
 
 block_cipher = None
 
 ctk_path = os.path.dirname(customtkinter.__file__)
+tcltk_data = [
+    (os.path.join(project_root, 'build-assets', '_tcl_data'), '_tcl_data'),
+    (os.path.join(project_root, 'build-assets', '_tk_data'), '_tk_data'),
+]
+base_prefix = sys.base_prefix
+tcl_binaries = [
+    (os.path.join(base_prefix, 'DLLs', 'tcl90.dll'), '.'),
+    (os.path.join(base_prefix, 'DLLs', 'tcl9tk90.dll'), '.'),
+    (os.path.join(base_prefix, 'DLLs', '_tkinter.pyd'), '.'),
+]
+
 
 a = Analysis(
     ['installer.py'],
     pathex=[],
-    binaries=[],
+    binaries=tcl_binaries,
     datas=[
         (ctk_path, 'customtkinter'),
         ('updater.py', '.'),
+        ('dependency_manager.py', '.'),
+        *tcltk_data,
     ],
-    hiddenimports=['requests', 'winshell', 'win32com.client'],
+    hiddenimports=['requests', 'winshell', 'win32com.client', 'dependency_manager'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

@@ -28,7 +28,9 @@ class SettingsManager:
             #  - "beta": pick the latest prerelease
             "update_channel": "stable",
             # The app must not collect telemetry by default per user request
-            "telemetry_opt_in": False
+            "telemetry_opt_in": False,
+            # Auto-fill the URL field when a YouTube link is copied
+            "auto_clipboard_detect": True
         }
         self.settings = self.load_settings()
 
