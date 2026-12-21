@@ -1,7 +1,7 @@
 # YouTube Audio/Video Downloader
 
 [![Build Status](https://img.shields.io/badge/build-passing-brightgreen)](https://github.com/Abel-Ajish/YT-Downloader)
-[![Version](https://img.shields.io/badge/version-1.2.0-blue)](https://github.com/Abel-Ajish/YT-Downloader/releases)
+[![Version](https://img.shields.io/badge/version-2.0.0-blue)](https://github.com/Abel-Ajish/YT-Downloader/releases)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 A production-ready, high-performance YouTube downloader with a modern guided UI, built with Python, CustomTkinter, and yt-dlp.
@@ -10,7 +10,7 @@ A production-ready, high-performance YouTube downloader with a modern guided UI,
 
 ---
 
-## ✨ What's New in v1.2.0
+## ✨ What's New in v2.0.0
 
 - **Guided 3-Step Wizard Flow**: Seamless step-by-step experience from URL entry to format selection and live download progress.
 - **Smart Clipboard Auto-Detection**: Automatically detects copied YouTube links and prefills the URL field.

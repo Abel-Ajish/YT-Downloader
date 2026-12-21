@@ -18,7 +18,7 @@ GITHUB_REPO = "Abel-Ajish/YT-Downloader"
 APP_NAME = "YT-Downloader"
 # Pinned release version (keep in sync with VERSION in download.pyw).
 # NOTE: never use releases/latest - GitHub excludes prereleases from "latest".
-APP_VERSION = "v1.2.0"
+APP_VERSION = "v2.0.0"
 INSTALL_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "YTDownloader"
 APP_EXE_URL = f"https://github.com/{GITHUB_REPO}/releases/download/{APP_VERSION}/YT-Downloader.exe"
 UNINSTALLER_EXE_URL = f"https://github.com/{GITHUB_REPO}/releases/download/{APP_VERSION}/uninstaller.exe"
