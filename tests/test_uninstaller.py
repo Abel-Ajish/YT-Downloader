@@ -45,12 +45,14 @@ def test_schedule_self_delete_failure_cleans_up_and_returns_false(tmp_path):
 
     def failing_popen(args, **kwargs):
         seen["bat"] = Path(args[2])
+        seen["pid_file"] = Path(kwargs["env"]["_pid_check_file"])
         raise OSError("cannot spawn")
 
     with patch("uninstaller.platform.system", return_value="Windows"), \
             patch("uninstaller.subprocess.Popen", side_effect=failing_popen):
         assert uninstaller.schedule_self_delete(tmp_path / "app") is False
     assert not seen["bat"].exists()
+    assert not seen["pid_file"].exists()  # failure path cleans both temp files
 
 
 def test_schedule_self_delete_non_windows_is_noop(tmp_path):

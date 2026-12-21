@@ -265,6 +265,13 @@ class MegaDownloader(ctk.CTk):
         failed = [name for name, result in results.items() if not result.success]
         if failed:
             logger.warning("Dependency installation incomplete: %s", ", ".join(failed))
+            if any(name in ("ffmpeg", "ffprobe") for name in failed):
+                # Same Safe Mode fallback as declining the FFmpeg install,
+                # regardless of the yt-dlp branch below.
+                try:
+                    self.compat_switch.select()
+                except Exception:
+                    pass
             if yt_dlp is None:
                 self.status_label.configure(text="yt-dlp is still missing - downloads disabled.", text_color="#c92a2a")
                 self.download_btn.configure(state="disabled")
@@ -274,11 +281,6 @@ class MegaDownloader(ctk.CTk):
                                      parent=self)
             else:
                 if any(name in ("ffmpeg", "ffprobe") for name in failed):
-                    # Same Safe Mode fallback as declining the FFmpeg install.
-                    try:
-                        self.compat_switch.select()
-                    except Exception:
-                        pass
                     self.status_label.configure(text="FFmpeg install failed - Safe Mode enabled. See logs.", text_color="#e8590c")
                 else:
                     self.status_label.configure(text="Some dependencies failed to install - see logs.", text_color="#e8590c")
@@ -599,7 +601,11 @@ class MegaDownloader(ctk.CTk):
     def _cancel_if_requested(self):
         """Update the UI once if cancellation was requested and return True."""
         if self._cancel_event.is_set():
-            self.after(0, lambda: self.status_label.configure(text="Download cancelled.", text_color="#e8590c"))
+            if not self._ui_closed:
+                try:
+                    self.after(0, lambda: self.status_label.configure(text="Download cancelled.", text_color="#e8590c"))
+                except Exception:
+                    pass  # widget destroyed during shutdown; still cancelled
             return True
         return False
 

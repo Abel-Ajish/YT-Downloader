@@ -439,7 +439,10 @@ def _add_user_site_to_path() -> None:
         user_site = site.getusersitepackages()
     except Exception:
         return
-    if user_site and user_site not in sys.path:
+    def _norm(path: str) -> str:
+        return os.path.normcase(os.path.abspath(path))
+
+    if user_site and _norm(user_site) not in {_norm(p) for p in sys.path if p}:
         sys.path.append(user_site)
         importlib.invalidate_caches()
 

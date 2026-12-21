@@ -486,6 +486,20 @@ def test_add_user_site_to_path_when_missing():
             dm.sys.path.remove(fake_site)
 
 
+def test_add_user_site_to_path_ignores_equivalent_variant():
+    fake_site = "/fake-user-site-variant"
+    variant = fake_site + "/"  # same dir, different string form
+    dm.sys.path.append(variant)
+    try:
+        with patch("dependency_manager.site.getusersitepackages",
+                   return_value=fake_site):
+            dm._add_user_site_to_path()
+        assert fake_site not in dm.sys.path
+    finally:
+        while variant in dm.sys.path:
+            dm.sys.path.remove(variant)
+
+
 def test_cli_install_missing_json_is_pure_json(capsys):
     import json as _json
     with patch("dependency_manager.ensure_headless_dependencies",

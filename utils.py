@@ -94,7 +94,10 @@ def normalize_youtube_url(url) -> str:
     if not url:
         return url
     scheme, separator, rest = url.partition("://")
-    if separator:
+    # Only a leading scheme counts: "://" later in a schemeless URL's
+    # path/query (before any /, ?, # there is no scheme) must not stop
+    # us from adding one.
+    if separator and not any(c in scheme for c in "/?#"):
         if scheme.lower() in ("http", "https"):
             return scheme.lower() + "://" + rest
         return url

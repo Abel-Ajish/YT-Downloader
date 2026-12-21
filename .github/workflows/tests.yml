@@ -75,6 +75,8 @@ jobs:
       - name: Run dependency tests before building
         run: |
           pytest tests/test_dependency_manager.py -q
+      - name: Compile-check entry points before building
+        run: |
           python -m py_compile download.pyw installer.py cli.py dependency_manager.py
       - name: Run build script
         run: |

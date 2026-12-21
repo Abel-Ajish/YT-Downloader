@@ -75,12 +75,14 @@ def schedule_self_delete(directory: Path):
     if platform.system() != "Windows":
         return False
     bat_path = None
+    pid_path = None
     try:
         env = dict(os.environ)
         env["_uninstall_dir"] = str(directory)
         env["_uninstaller_pid"] = str(os.getpid())
         pid_fd, pid_name = tempfile.mkstemp(prefix="yt-downloader-pid-", suffix=".txt")
         os.close(pid_fd)
+        pid_path = Path(pid_name)
         env["_pid_check_file"] = pid_name
         # A real batch file: an inline `cmd /c` string cannot reliably use
         # goto/labels, and pipes hang in a detached (no-console) process --
@@ -122,11 +124,12 @@ def schedule_self_delete(directory: Path):
         )
         return True
     except Exception:
-        if bat_path is not None:
-            try:
-                bat_path.unlink()
-            except OSError:
-                pass
+        for temp_path in (bat_path, pid_path):
+            if temp_path is not None:
+                try:
+                    temp_path.unlink()
+                except OSError:
+                    pass
         return False
 
 
@@ -149,7 +152,18 @@ def run_uninstaller():
         # 2. Shortcuts (desktop + start menu).
         remove_shortcuts()
 
-        # 3. Install directory.
+        # 3. Optional user data (settings, themes, logs). Ask BEFORE
+        # scheduling deletion: this prompt blocks indefinitely, and the
+        # helper's bounded wait could otherwise fire while we are still
+        # alive (leaving a locked exe behind a false "Success").
+        settings_dir = Path.home() / ".yt_downloader"
+        remove_settings = messagebox.askyesno(
+            "Remove Data", "Do you also want to remove your settings and logs?"
+        )
+        if remove_settings and settings_dir.exists():
+            shutil.rmtree(settings_dir, ignore_errors=True)
+
+        # 4. Install directory.
         directory = install_dir()
         scheduled = False
         if directory.exists():
@@ -157,14 +171,6 @@ def run_uninstaller():
             if directory.exists():
                 # Our own exe is running from inside it; finish after exit.
                 scheduled = schedule_self_delete(directory)
-
-        # 4. Optional user data (settings, themes, logs).
-        settings_dir = Path.home() / ".yt_downloader"
-        remove_settings = messagebox.askyesno(
-            "Remove Data", "Do you also want to remove your settings and logs?"
-        )
-        if remove_settings and settings_dir.exists():
-            shutil.rmtree(settings_dir, ignore_errors=True)
 
         if directory.exists() and not scheduled:
             messagebox.showwarning(

@@ -3,8 +3,10 @@ import os
 import sys
 
 project_root = os.path.dirname(os.path.abspath(SPEC))
-if not os.path.isdir(os.path.join(project_root, 'build-assets', '_tcl_data')):
-    raise SystemExit("Missing Tcl/Tk build assets. Run: python scripts/prepare_build_assets.py")
+for _asset_dir in ('_tcl_data', '_tk_data'):
+    _asset_path = os.path.join(project_root, 'build-assets', _asset_dir)
+    if not os.path.isdir(_asset_path) or not os.listdir(_asset_path):
+        raise SystemExit("Missing Tcl/Tk build assets. Run: python scripts/prepare_build_assets.py")
 tcltk_data = [
     (os.path.join(project_root, 'build-assets', '_tcl_data'), '_tcl_data'),
     (os.path.join(project_root, 'build-assets', '_tk_data'), '_tk_data'),

@@ -73,6 +73,9 @@ def test_normalize_youtube_url_schemeless_and_other():
         "https://www.youtube.com/watch?v=x"
     # Non-http(s) schemes pass through for the validator to reject.
     assert normalize_youtube_url("ftp://youtube.com/watch?v=x") == "ftp://youtube.com/watch?v=x"
+    # "://" later in a schemeless URL's query is not a scheme.
+    assert normalize_youtube_url("youtube.com/watch?v=x://evil") == \
+        "http://youtube.com/watch?v=x://evil"
     assert normalize_youtube_url("") == ""
     assert normalize_youtube_url(None) is None
 
