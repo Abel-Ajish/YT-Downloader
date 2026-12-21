@@ -31,11 +31,19 @@ jobs:
         pip install -r requirements.txt
         pip install pytest
 
-    - name: Run tests (including dependency manager)
+    # Separate steps: in pwsh a multi-command step only fails on the LAST
+    # command's exit code, which would mask failing tests (see PR review).
+    - name: Compile-check entry points
       run: |
         python -m py_compile download.pyw installer.py cli.py dependency_manager.py uninstaller.py updater.py build.py
+    - name: Test dependency manager (yt-dlp / FFmpeg checks & installs)
+      run: |
         pytest tests/test_dependency_manager.py -q
+    - name: Run full test suite
+      run: |
         pytest -q
+    - name: Dependency preflight smoke test
+      run: |
         python -m dependency_manager --check
 
     - name: Prepare Tcl/Tk build assets

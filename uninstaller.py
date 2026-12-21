@@ -3,6 +3,7 @@ import shutil
 import platform
 import subprocess
 import sys
+import tempfile
 import tkinter as tk
 from tkinter import messagebox
 from pathlib import Path
@@ -73,21 +74,59 @@ def schedule_self_delete(directory: Path):
     """
     if platform.system() != "Windows":
         return False
+    bat_path = None
     try:
-        import subprocess, os
         env = dict(os.environ)
         env["_uninstall_dir"] = str(directory)
         env["_uninstaller_pid"] = str(os.getpid())
-        # Safely quoted path, waiting for parent PID to exit before rmdir
-        cmd = 'for /l %i in (1,1,30) do (tasklist /FI "PID eq %_uninstaller_pid%" 2>nul | findstr /I "%_uninstaller_pid%" >nul || goto :del) & timeout /t 1 /nobreak >nul\n:del\nrmdir /s /q "%_uninstall_dir%"'
+        pid_fd, pid_name = tempfile.mkstemp(prefix="yt-downloader-pid-", suffix=".txt")
+        os.close(pid_fd)
+        env["_pid_check_file"] = pid_name
+        # A real batch file: an inline `cmd /c` string cannot reliably use
+        # goto/labels, and pipes hang in a detached (no-console) process --
+        # verified empirically -- so tasklist/findstr go through a file and
+        # ping provides the sleep (timeout needs a console stdin). Bounded
+        # wait (60 tries) for this process to exit, then delete the
+        # directory and the helper script itself.
+        script = "\r\n".join([
+            "@echo off",
+            "set /a tries=0",
+            ":wait",
+            'tasklist /FI "PID eq %_uninstaller_pid%" > "%_pid_check_file%" 2>nul',
+            'findstr /I "%_uninstaller_pid%" "%_pid_check_file%" >nul',
+            "if errorlevel 1 goto :del",
+            "set /a tries+=1",
+            "if %tries% GEQ 60 goto :del",
+            "ping -n 2 127.0.0.1 >nul",
+            "goto :wait",
+            ":del",
+            'rmdir /s /q "%_uninstall_dir%"',
+            'del "%_pid_check_file%"',
+            'del "%~f0"',
+        ]) + "\r\n"
+        fd, bat_name = tempfile.mkstemp(
+            prefix="yt-downloader-uninstall-", suffix=".bat")
+        bat_path = Path(bat_name)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(script)
         subprocess.Popen(
-            ["cmd", "/c", cmd],
-            creationflags=0x00000008,  # DETACHED_PROCESS
+            [os.environ.get("COMSPEC", "cmd.exe"), "/c", str(bat_path)],
+            # Run outside the directory being deleted so we don't lock it.
+            cwd=str(Path(directory).parent),
+            creationflags=0x00000008 | 0x00000200,  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
             close_fds=True,
             env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
         return True
     except Exception:
+        if bat_path is not None:
+            try:
+                bat_path.unlink()
+            except OSError:
+                pass
         return False
 
 

@@ -28,9 +28,15 @@ def report_with(*statuses):
 # ---------------------------------------------------------------------------
 
 def test_merge_paths_dedupes_and_drops_blanks():
+    # Platform-native names only: Windows drive paths contain ':' which is
+    # the separator on Linux/macOS and would split spuriously there.
     sep = dm.os.pathsep
-    merged = dm._merge_paths(f"C:\\a{sep}C:\\b", f"C:\\b{sep}{sep}C:\\c")
-    assert merged.split(sep) == ["C:\\a", "C:\\b", "C:\\c"]
+    import os as _os
+    alpha = _os.path.join("alpha", "one")
+    beta = _os.path.join("beta", "two")
+    gamma = _os.path.join("gamma", "three")
+    merged = dm._merge_paths(f"{alpha}{sep}{beta}", f"{beta}{sep}{sep}{gamma}")
+    assert merged.split(sep) == [alpha, beta, gamma]
 
 
 def test_first_version_token():
@@ -446,6 +452,55 @@ def test_cli_install_missing_exit_zero_and_ffmpeg_warning_only(capsys):
         assert dm.main(["--install-missing"]) == 0  # degraded is not failure
     ensure.assert_called_once()
     assert ensure.call_args.kwargs.get("install") is True or ensure.call_args[1].get("install") is True
+
+
+def test_pip_command_omits_user_flag_inside_virtualenv():
+    # pip rejects --user in a venv ("User site-packages are not visible").
+    with patch.object(dm.sys, "prefix", "/fake/venv"), \
+            patch.object(dm.sys, "base_prefix", "/fake/base"), \
+            patch.object(dm.sys, "executable", "python.exe"):
+        assert dm._pip_install_command("yt-dlp") == [
+            "python.exe", "-m", "pip", "install", "yt-dlp"]
+    with patch.object(dm.sys, "prefix", "/fake/base"), \
+            patch.object(dm.sys, "base_prefix", "/fake/base"), \
+            patch.object(dm.sys, "executable", "python.exe"):
+        assert dm._pip_install_command("yt-dlp") == [
+            "python.exe", "-m", "pip", "install", "--user", "yt-dlp"]
+
+
+def test_add_user_site_to_path_when_missing():
+    fake_site = "/fake-user-site-xyz"
+    assert fake_site not in dm.sys.path
+    try:
+        with patch("dependency_manager.site.getusersitepackages",
+                   return_value=fake_site):
+            dm._add_user_site_to_path()
+        assert fake_site in dm.sys.path
+        # Idempotent: a second call does not append a duplicate.
+        with patch("dependency_manager.site.getusersitepackages",
+                   return_value=fake_site):
+            dm._add_user_site_to_path()
+        assert dm.sys.path.count(fake_site) == 1
+    finally:
+        while fake_site in dm.sys.path:
+            dm.sys.path.remove(fake_site)
+
+
+def test_cli_install_missing_json_is_pure_json(capsys):
+    import json as _json
+    with patch("dependency_manager.ensure_headless_dependencies",
+               return_value=_ok_report()) as ensure:
+        assert dm.main(["--install-missing", "--json"]) == 0
+    out = capsys.readouterr().out
+    parsed = _json.loads(out)  # whole stdout must be one JSON document
+    assert parsed["ok"] is True
+    # The progress logger passed in JSON mode must stay silent.
+    log = ensure.call_args.kwargs.get("log")
+    if log is None:
+        log = ensure.call_args[1].get("log")
+    assert log is not None
+    log("should not appear")
+    assert "should not appear" not in capsys.readouterr().out
 
 
 def test_dependency_manager_facade_delegates():

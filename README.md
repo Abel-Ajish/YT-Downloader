@@ -91,9 +91,11 @@ A production-ready, high-performance YouTube downloader with a modern guided UI,
 
 ## 🏗️ Build Instructions
 
-To build standalone Windows executables using PyInstaller:
+To build standalone Windows executables using PyInstaller, first generate the Tcl/Tk assets the specs bundle (`build-assets/` is gitignored; `python build.py` runs this step for you):
 
 ```bash
+python scripts/prepare_build_assets.py
+
 # Build standalone app
 pyinstaller YT-Downloader.spec
 

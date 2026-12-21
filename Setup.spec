@@ -7,6 +7,8 @@ block_cipher = None
 
 ctk_path = os.path.dirname(customtkinter.__file__)
 project_root = os.path.dirname(os.path.abspath(SPEC))
+if not os.path.isdir(os.path.join(project_root, 'build-assets', '_tcl_data')):
+    raise SystemExit("Missing Tcl/Tk build assets. Run: python scripts/prepare_build_assets.py")
 tcltk_data = [
     (os.path.join(project_root, 'build-assets', '_tcl_data'), '_tcl_data'),
     (os.path.join(project_root, 'build-assets', '_tk_data'), '_tk_data'),

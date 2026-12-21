@@ -29,6 +29,7 @@ import logging
 import os
 import platform
 import shutil
+import site
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -283,6 +284,7 @@ def is_yt_dlp_installed() -> bool:
 def load_yt_dlp():
     """(Re)import yt_dlp after a pip install; return module or None."""
     try:
+        _add_user_site_to_path()
         importlib.invalidate_caches()
         sys.modules.pop("yt_dlp", None)
         return _import_module("yt_dlp")
@@ -410,22 +412,58 @@ def install_ffmpeg(timeout: int = DEFAULT_INSTALL_TIMEOUT) -> tuple[bool, str]:
         return False, str(exc)
 
 
+def _in_virtualenv() -> bool:
+    return sys.prefix != getattr(sys, "base_prefix", sys.prefix)
+
+
+def _pip_install_command(distribution: str) -> list[str]:
+    # pip rejects --user inside a venv ("User site-packages are not
+    # visible in this virtualenv"), so only use it for system installs.
+    command = [sys.executable, "-m", "pip", "install"]
+    if not _in_virtualenv():
+        command.append("--user")
+    command.append(distribution)
+    return command
+
+
+def _add_user_site_to_path() -> None:
+    """Make a (possibly newly created) user-site dir importable.
+
+    site.py only puts the user-site directory on sys.path when it already
+    exists at startup; if pip just created it, imports would still fail
+    until a restart, so add it explicitly. Never raises.
+    """
+    if is_frozen() or _in_virtualenv():
+        return
+    try:
+        user_site = site.getusersitepackages()
+    except Exception:
+        return
+    if user_site and user_site not in sys.path:
+        sys.path.append(user_site)
+        importlib.invalidate_caches()
+
+
 def _pip_install(distribution: str, timeout: int = DEFAULT_PIP_TIMEOUT) -> InstallResult:
     if is_frozen():
         return InstallResult(
             False,
             f"Cannot pip-install '{distribution}' inside the packaged app; "
             "reinstall YT-Downloader instead.")
-    command = [sys.executable, "-m", "pip", "install", "--user", distribution]
+    command = _pip_install_command(distribution)
     result = _run_install_command(command, timeout)
     if result.success:
+        _add_user_site_to_path()
         return result
     # pip itself may be missing on bare/minimal installs: bootstrap once.
     if "No module named pip" in result.message:
         bootstrap = _run_install_command(
             [sys.executable, "-m", "ensurepip", "--default-pip"], timeout)
         if bootstrap.success:
-            return _run_install_command(command, timeout)
+            retry = _run_install_command(command, timeout)
+            if retry.success:
+                _add_user_site_to_path()
+            return retry
         return InstallResult(False, f"pip bootstrap failed: {bootstrap.message}",
                              bootstrap.command)
     return result
@@ -690,8 +728,9 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.install_missing:
+            # JSON mode must emit only JSON on stdout: silence progress text.
             report = ensure_headless_dependencies(
-                install=True, log=None if args.json else print)
+                install=True, log=(lambda _msg: None) if args.json else print)
         else:
             report = collect_report()
             if not args.json:

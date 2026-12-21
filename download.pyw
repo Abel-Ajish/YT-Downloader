@@ -33,7 +33,7 @@ from tkinter import filedialog, messagebox
 from logger_config import setup_logging
 from dependency_manager import collect_report, install_missing, load_yt_dlp
 from settings_manager import SettingsManager
-from utils import sanitize_filename, extract_youtube_url, yt_dlp_js_opts
+from utils import sanitize_filename, extract_youtube_url, yt_dlp_js_opts, normalize_youtube_url
 from theme_manager import ThemeManager, auto_load_saved_theme
 
 # Initialize logging
@@ -53,8 +53,7 @@ def is_valid_youtube_url(url: str) -> bool:
         if not url:
             return False
 
-        if not url.startswith(('http://', 'https://')):
-            url = 'http://' + url
+        url = normalize_youtube_url(url)
 
         parsed = urlparse(url)
         if parsed.scheme not in ('http', 'https') or not parsed.hostname:
@@ -274,7 +273,15 @@ class MegaDownloader(ctk.CTk):
                                      "Try: pip install -r requirements.txt",
                                      parent=self)
             else:
-                self.status_label.configure(text="Some dependencies failed to install - see logs.", text_color="#e8590c")
+                if any(name in ("ffmpeg", "ffprobe") for name in failed):
+                    # Same Safe Mode fallback as declining the FFmpeg install.
+                    try:
+                        self.compat_switch.select()
+                    except Exception:
+                        pass
+                    self.status_label.configure(text="FFmpeg install failed - Safe Mode enabled. See logs.", text_color="#e8590c")
+                else:
+                    self.status_label.configure(text="Some dependencies failed to install - see logs.", text_color="#e8590c")
             return
         self.status_label.configure(text="Dependencies installed successfully.", text_color="#2b8a3e")
         if yt_dlp is not None:
@@ -608,6 +615,7 @@ class MegaDownloader(ctk.CTk):
     def _dispatch_retry(self, retry_with_fallback, attempt, request):
         """Dispatch a queued retry only if cancellation is not active."""
         if self._cancel_event.is_set():
+            self._cancel_if_requested()
             self._finish_download_terminal_state()
             return
         threading.Thread(
@@ -926,7 +934,7 @@ class MegaDownloader(ctk.CTk):
         """Snapshot per-request UI values (main thread) once, so retries
         replay the original request instead of rereading mutable widgets."""
         return {
-            "url": self.url_entry.get().strip(),
+            "url": normalize_youtube_url(self.url_entry.get().strip()),
             "media_type": self.type_menu.get(),
             "quality": self.quality_menu.get(),
             "codec": self.codec_menu.get(),
@@ -971,9 +979,10 @@ class MegaDownloader(ctk.CTk):
         if request is None:
             request = self._capture_download_request()
         if self._cancel_event.is_set():
+            self._cancel_if_requested()
             self._finish_download_terminal_state()
             return
-        url = request["url"]
+        url = normalize_youtube_url(request["url"])
         save_dir = request["save_dir"]
         retry_scheduled = False
         if yt_dlp is None:

@@ -1,5 +1,5 @@
 import pytest
-from utils import sanitize_filename, safe_join, extract_youtube_url, yt_dlp_js_opts
+from utils import sanitize_filename, safe_join, extract_youtube_url, yt_dlp_js_opts, normalize_youtube_url
 
 
 def test_sanitize_basic():
@@ -57,6 +57,24 @@ def test_extract_youtube_url_none_for_non_youtube():
     assert extract_youtube_url("https://youtube.com.attacker.com/watch?v=abc123") is None
     assert extract_youtube_url("") is None
     assert extract_youtube_url(None) is None
+
+
+def test_normalize_youtube_url_uppercase_scheme():
+    # Scheme is lowercased; host/path/query (case-sensitive IDs) untouched.
+    assert normalize_youtube_url("HTTPS://www.youtube.com/watch?v=AbC123") == \
+        "https://www.youtube.com/watch?v=AbC123"
+    assert normalize_youtube_url("HtTp://youtu.be/AbC123") == "http://youtu.be/AbC123"
+
+
+def test_normalize_youtube_url_schemeless_and_other():
+    assert normalize_youtube_url("youtu.be/dQw4w9WgXcQ") == "http://youtu.be/dQw4w9WgXcQ"
+    assert normalize_youtube_url("youtube.com/watch?v=x") == "http://youtube.com/watch?v=x"
+    assert normalize_youtube_url("  https://www.youtube.com/watch?v=x  ") == \
+        "https://www.youtube.com/watch?v=x"
+    # Non-http(s) schemes pass through for the validator to reject.
+    assert normalize_youtube_url("ftp://youtube.com/watch?v=x") == "ftp://youtube.com/watch?v=x"
+    assert normalize_youtube_url("") == ""
+    assert normalize_youtube_url(None) is None
 
 
 def test_yt_dlp_js_opts_node(monkeypatch):

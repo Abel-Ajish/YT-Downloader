@@ -80,6 +80,27 @@ def extract_youtube_url(text) -> str | None:
     return url.rstrip(".,)")  # punctuation often glued on in copied text
 
 
+def normalize_youtube_url(url) -> str:
+    """Canonicalize the scheme of a user-entered URL for validation/download.
+
+    Lowercases an http/https scheme (``HTTPS://`` -> ``https://``) without
+    touching host, path, or query (video IDs are case-sensitive), and adds
+    ``http://`` to schemeless input (``youtu.be/...``). Non-http(s)
+    schemes are returned unchanged so validation can reject them.
+    """
+    if not url or not isinstance(url, str):
+        return url
+    url = url.strip()
+    if not url:
+        return url
+    scheme, separator, rest = url.partition("://")
+    if separator:
+        if scheme.lower() in ("http", "https"):
+            return scheme.lower() + "://" + rest
+        return url
+    return "http://" + url
+
+
 def yt_dlp_js_opts() -> dict:
     """yt-dlp options enabling its JS challenge solver when available.
 
